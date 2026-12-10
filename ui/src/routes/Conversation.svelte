@@ -3,11 +3,14 @@
   // and notices, the composer under them. The run belongs to the server: this screen shows it as
   // it goes and sends what the person says or decides.
   import ChipBuddy from '../components/ChipBuddy.svelte';
+  import MachineStrip from '../components/machine/MachineStrip.svelte';
   import Icon from '../components/Icon.svelte';
   import Composer from '../components/chat/Composer.svelte';
   import MessageItem from '../components/chat/MessageItem.svelte';
   import RunGroup from '../components/chat/RunGroup.svelte';
   import SystemPrompt from '../components/chat/SystemPrompt.svelte';
+  import Waiting from '../components/chat/Waiting.svelte';
+  import { modelTitle } from '../lib/modelName';
   import { contextAdvice } from '../lib/context';
   import { blocks, latestFile } from '../lib/items';
   import { agent } from '../stores/agent.svelte';
@@ -23,11 +26,26 @@
     return '';
   });
   let file = $derived(latestFile(agent.items));
+  // The round runs and nothing of its answer shows yet: the place the answer will take says so.
+  let waiting = $derived.by(() => {
+    if (agent.sending) return true;
+    if (!agent.running || agent.current?.state === 'waiting') return false;
+    const last = agent.items[agent.items.length - 1];
+    if (!last) return true;
+    if (last.kind === 'assistant') return !last.text && !last.reasoning;
+    return last.kind === 'user' || (last.kind === 'tool' && last.state !== 'composing');
+  });
   let ctx = $derived(contextAdvice(server.info?.model, server.params));
   let ws = $derived(agent.workspaces.find((w) => w.id === agent.workspace) ?? null);
   // Questions to try on an empty conversation, once a model can answer them.
   const TRIES = ['conversation.try.1', 'conversation.try.2', 'conversation.try.3'] as const;
   let canTry = $derived(!ws && !agent.sending && (agent.route !== 'local' || server.ready));
+  // Ready, with a plan that saw the machine: the welcome is this computer, wired as the Machine
+  // screen draws it, instead of a greeting any app could make.
+  let machinePlan = $derived.by(() => {
+    const p = server.plan;
+    return !ws && agent.route === 'local' && server.ready && p?.available && !p.error && p.host ? p : null;
+  });
   let title = $derived(agent.current?.title || (agent.currentId ? t('conversation.untitled') : t('conversation.new')));
 
   // Keep the newest words in view while they stream, unless the person scrolled up to read.
@@ -58,10 +76,9 @@
 
 <SystemPrompt bind:open={showSystem} />
 
-<div class="conversation">
+<!-- The conversation lies on the bench too: the mat's fine lines only, quiet behind the words. -->
+<div class="conversation mat quiet">
   <header class="head">
-    {#if agent.items.length > 0 || agent.running}<ChipBuddy size={36} />{/if}
-    <span class="spacer"></span>
     <h1 title={title}>{title}</h1>
     {#if ws}<span class="badge" title={ws.path}><Icon name="folder" size={13} />{ws.name}</span>{/if}
     {#if agent.current && agent.mode !== 'ask'}<span class="badge {agent.mode === 'full' ? 'warn' : ''}">{t(`mode.${agent.mode}`)}</span>{/if}
@@ -91,16 +108,22 @@
           <span class="skeleton"></span><span class="skeleton"></span><span class="skeleton short"></span>
         </div>
       {:else if agent.items.length === 0 && agent.decisions.length === 0}
-        <div class="welcome">
-          <ChipBuddy size={96} greet />
-          <h2>{t('conversation.welcome')}</h2>
-          <p class="muted">{ws ? t('conversation.welcome.folder', { name: ws.name }) : t('conversation.welcome.plain')}</p>
+        <div class="welcome" class:machine={!!machinePlan}>
+          {#if machinePlan}
+            <MachineStrip plan={machinePlan} />
+            <h2>{t('conversation.welcome.here')}</h2>
+            <p class="muted">{t('conversation.welcome.loaded', { name: modelTitle(server.info?.model?.name ?? '') })}</p>
+          {:else}
+            <ChipBuddy />
+            <h2>{t('conversation.welcome')}</h2>
+            <p class="muted">{ws ? t('conversation.welcome.folder', { name: ws.name }) : t('conversation.welcome.plain')}</p>
+          {/if}
           {#if canTry}
             <!-- The first success is one click away: a question that shows what the model does,
                  sent as it is, editable afterwards like any message. -->
             <div class="tries" role="group" aria-label={t('conversation.try')}>
               {#each TRIES as key (key)}
-                <button type="button" class="try" onclick={() => agent.send(t(key))}>{t(key)}</button>
+                <button type="button" class="try" title={t(key)} onclick={() => agent.send(t(key))}><span>{t(key)}</span></button>
               {/each}
             </div>
           {/if}
@@ -114,6 +137,8 @@
           <MessageItem item={b.item} last={b.item.id === lastAssistant} />
         {/if}
       {/each}
+
+      {#if waiting}<Waiting />{/if}
 
       {#each agent.decisions as d (d.id)}
         <section class="decision card" aria-label={t('choose.result')}>
@@ -173,7 +198,6 @@
     gap: var(--s2);
     min-height: 3rem;
     padding: 0 var(--s4);
-    border-bottom: var(--edge) solid var(--line);
   }
   .head h1 {
     margin: 0;
@@ -184,17 +208,15 @@
     white-space: nowrap;
     min-width: 0;
   }
-  /* On a phone the top bar already names the conversation: the head stays only for what it adds
-     (the folder, the mode, the preview), and goes when it would be an empty strip. */
+  /* The conversation's title, and no status words (the model card says what the engine does). On
+     a phone the top bar names it (App.svelte): the head keeps only the folder, the mode, the system
+     prompt and the preview. */
   @media (max-width: 899px) {
     .head h1 {
       display: none;
     }
     .head {
       min-height: 2.5rem;
-    }
-    .head:not(:has(.badge, button, .buddy)) {
-      display: none;
     }
   }
   .log {
@@ -229,38 +251,54 @@
     flex: 1;
     min-width: 12rem;
   }
+  /* The welcome reads from the left like the answers that will follow it: who answers, the
+     question, then things to try as rows of a list, not a centred stack of buttons. */
   .welcome {
     display: flex;
     flex-direction: column;
-    align-items: center;
-    text-align: center;
     gap: var(--s2);
-    margin: 12vh auto 0;
-    max-width: 30rem;
+    margin: 10vh 0 0;
+  }
+  /* With the machine drawn, the strip is the welcome's top: it starts close under the head. */
+  .welcome.machine {
+    margin-top: clamp(var(--s3), 4vh, var(--s6));
+  }
+  .welcome h2 {
+    margin: var(--s5) 0 0;
+    font-size: clamp(1.75rem, 1.2rem + 2vw, 2.5rem);
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    overflow-wrap: break-word;
+    min-width: 0;
   }
   .tries {
     display: flex;
     flex-direction: column;
-    gap: var(--s2);
-    margin-top: var(--s3);
-    width: 100%;
+    margin-top: var(--s4);
+    border-top: var(--edge) solid var(--line);
   }
   .try {
     justify-content: flex-start;
     text-align: left;
     white-space: normal;
     font-weight: 500;
-    background: var(--surface);
-    border-color: var(--line);
-    box-shadow: var(--shadow-sm);
+    min-height: 3rem;
+    padding: var(--s2) 0;
+    background: transparent;
+    border: none;
+    border-bottom: var(--edge) solid var(--line);
+    border-radius: 0;
+  }
+  /* One line each: a long try ends in an ellipsis on a narrow screen; its title holds it whole. */
+  .try span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .try:hover:not(:disabled) {
-    border-color: var(--line-strong);
-  }
-  .welcome h2 {
-    margin: var(--s2) 0 0;
-    font-size: 1.375rem;
-    overflow-wrap: anywhere;
+    background: var(--hover);
   }
   .skel {
     display: flex;

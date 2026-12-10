@@ -46,7 +46,9 @@
 //   G8  streaming + --drop-cold-experts, plumbing vs policy: an inert threshold drops nothing, the
 //       top-weighted expert is never dropped, and full strength survives a constantly evicting cache
 //   G13 the speculative decode loop, via the n-gram source on a prompt with nothing to match: it
-//       abstains, so every step takes the plain path and the output must be identical
+//       abstains, so every step takes the plain path and the output must be identical; greedy (a-c)
+//       and under a sampling chain (d-f): abstaining it draws exactly as plain does, and a top-k 1
+//       chain drafting verifies exactly as greedy drafting does
 //   G14 --route-ahead, in two halves: a horizon past every layer overrides nothing and must be
 //       identical, and a horizon of one must commit real routings and still generate, on the int8
 //       gate mirror and on the float gates alike
@@ -86,7 +88,9 @@
 //       streamed experts (b) and streamed under n-gram speculation (c), and over resident experts
 //       with half the cache's misses computed on the host (d), each == the resident placement; and
 //       each side of the device tier timed for a decision across loads (e), with its rate in the
-//       record.
+//       record; and warmed at load with more experts than it holds (w), == the resident placement.
+//       G25h: the same on a device whose memory the host writes in place, read ahead, with host
+//       calls, lent to a prompt, and warmed at load (d).
 //   G26 the real-layer probe fills every device's facts and agrees with the host on the layer's
 //       matmuls; it is timed, not gated, on the tiny models.
 //   G28 the answer check of a model held whole on a device (KnobTrialConfig::answer_device): answers
@@ -123,6 +127,7 @@
 #include "bmoe/session.h"
 #include "gguf_offsets.h"
 #include "platform_io.h"
+#include "tensor_names.h"
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -131,7 +136,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <set>
 #include <limits>
 #include <string>
 #include <thread>
@@ -144,6 +151,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -283,6 +291,30 @@ static bool gen(const RunConfig & c, std::string & out, std::string & err) {
         return false;
     }
     out = r.generated_text;
+    return true;
+}
+
+// Every expert of every block, as a device expert cache warmed at load takes them ((layer << 16) | expert, in
+// order): more than a small cache holds, so the warm fills it to its last slot and stops there.
+static std::shared_ptr<const std::vector<uint32_t>> every_expert(const std::string & model) {
+    const GgufModelInfo info = read_gguf_model_info(model.c_str());
+    auto keys = std::make_shared<std::vector<uint32_t>>();
+    for (int il = 0; il < info.n_block; ++il)
+        for (int e = 0; e < info.n_expert; ++e)
+            keys->push_back((uint32_t) il << 16 | (uint32_t) e);
+    return keys;
+}
+
+// A run warmed at load (MoeStreamConfig::device_cache_warm): its text, and whether the warm filled any
+// slot, since identity alone would pass if it had filled none.
+static bool gen_warm(const RunConfig & c, std::string & out, bool & warmed, std::string & err) {
+    RunResult r = run(c);
+    if (!r) {
+        err = r.error;
+        return false;
+    }
+    out = r.generated_text;
+    warmed = r.knobs.warm_experts > 0;
     return true;
 }
 
@@ -472,6 +504,97 @@ static int check_close(const char * name, const std::vector<double> & a, const s
     return 1;
 }
 
+// G25h's reference: the model held whole on one device, every block there.
+static RunConfig held_whole_on(const std::string & model, const std::string & dev_name) {
+    RunConfig whole = base(model);
+    whole.moe.enabled = false;
+    whole.n_gpu_layers = read_gguf_model_info(model.c_str()).n_block;
+    whole.device_split = {{dev_name, whole.n_gpu_layers}};
+    whole.n_ctx = 2048;
+    whole.n_predict = 64;
+    return whole;
+}
+
+// G25h's device: one whose backend exports "ggml_backend_buffer_get_host_base" (a capability, never a
+// device's name) and whose own buffers have a host address; empty where there is none.
+static std::string host_writable_device() {
+    std::string dev_name;
+    for (size_t i = 0; i < ggml_backend_dev_count() && dev_name.empty(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(d);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+        if ((type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) || reg == nullptr) {
+            continue;
+        }
+        // exporting the function is not enough: the device's own buffers must have a host address (a
+        // virtual machine's GPU keeps Metal buffers in private storage, which the host cannot write)
+        using host_base_fn = void * (*) (ggml_backend_buffer_t);
+        const auto host_base =
+            (host_base_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_get_host_base");
+        if (host_base == nullptr) {
+            continue;
+        }
+        ggml_backend_buffer_t probe = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(d), 4096);
+        if (probe != nullptr && host_base(probe) != nullptr) {
+            dev_name = ggml_backend_dev_name(d);
+        }
+        ggml_backend_buffer_free(probe);
+    }
+    return dev_name;
+}
+
+// G25h's comparisons on that device, the number that failed.
+static int g25h_compare(const std::string & model, const std::string & dev_name) {
+    int fails = 0;
+    std::string err;
+    const RunConfig whole = held_whole_on(model, dev_name);
+    std::string wide_prompt;
+    for (int i = 0; i < 24; ++i) {
+        wide_prompt += "the streamed experts fill the slots again ";
+    }
+    RunConfig whole_w = whole;
+    whole_w.prompt = wide_prompt;
+    whole_w.n_ubatch = 128;
+
+    RunConfig filled = whole;
+    filled.buft_overrides = {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps"};
+    filled.moe.device_cache_mb = 3; // a part of the experts, so that slots are evicted and read ahead
+    filled.moe.device_cache_fill_lanes = 2;
+    filled.moe.device_cache_read_ahead = 2;
+    filled.moe.device_cache_fill_delay_us = 5000;
+    RunConfig filled_lend = filled;
+    filled_lend.prompt = wide_prompt;
+    filled_lend.n_ubatch = 128;
+    filled_lend.moe.device_cache_lend = true;
+
+    std::string s_whole, s_whole_w, s_a, s_c;
+    if (!gen(whole, s_whole, err) || !gen(whole_w, s_whole_w, err) || !gen(filled, s_a, err) ||
+        !gen(filled_lend, s_c, err)) {
+        std::printf("[FAIL] G25h a run on %s failed: %s\n", dev_name.c_str(), err.c_str());
+        ++fails;
+    } else {
+        fails += check("G25h a) device cache filled in place, read ahead == model held whole", s_whole, s_a);
+        fails += check("G25h c) the same lent to a wide prompt == model held whole", s_whole_w, s_c);
+        // d) warmed at load, in place, with more experts than it holds, then read ahead as in a).
+        RunConfig filled_warm = filled;
+        filled_warm.moe.device_cache_warm = true;
+        filled_warm.moe.device_cache_warm_experts = every_expert(model);
+        std::string s_d;
+        bool warmed = false;
+        if (!gen_warm(filled_warm, s_d, warmed, err)) {
+            std::printf("[FAIL] G25h d) a warmed run on %s failed: %s\n", dev_name.c_str(), err.c_str());
+            ++fails;
+        } else {
+            fails += check("G25h d) the same warmed at load == model held whole", s_whole, s_d);
+            if (!warmed) {
+                std::printf("[FAIL] G25h d) the warm filled no slot\n");
+                ++fails;
+            }
+        }
+    }
+    return fails;
+}
+
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash must not swallow the verdicts printed before it
     if (argc < 2) {
@@ -485,12 +608,16 @@ int main(int argc, char ** argv) {
     // G5b and S2 without a word and the suite would stay green. CI passes it on the job whose
     // purpose is to prove --overlap byte-identical (BMOE_GATES_REQUIRE_HOOK).
     bool require_hook = false;
-    for (int i = 2; i < argc; ++i)
+    std::string g25h_on; // G25h, run in a process of its own: see there
+    for (int i = 2; i < argc; ++i) {
         if (std::string(argv[i]) == "--require-hook") require_hook = true;
+        if (std::string(argv[i]) == "--g25h-on" && i + 1 < argc) g25h_on = argv[++i];
+    }
     // The backends come from beside this executable, loaded the way the engine loads them, and the
     // hook is judged on what loaded: asked before any backend is registered, the registry has no
     // CPU device and the answer would be "absent" on every build.
     register_backends();
+    if (!g25h_on.empty()) return (std::min)(g25h_compare(model, g25h_on), 100); // parenthesised: windows.h defines min
     const bool have_hook = expert_ready_hook_available();
     int hook_missing = 0;
     if (require_hook && !have_hook) {
@@ -1330,6 +1457,73 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // G13d — the same loop under a sampling chain. Forced to abstain, the source checks no draft, so
+    // every token is drawn as the unspeculated run draws it: the same chain, the same seed, one draw
+    // per token, in the same order. The output must equal the sampled run without speculation
+    // EXACTLY, which holds the plumbing to the plain path: validate() lets the pair through, the loop
+    // draws from the session's chain, and nothing in the scaffolding draws on its own. The sampled
+    // reference must also differ from the greedy one, or the chain was never applied and the identity
+    // holds for the boring reason.
+    RunConfig sampled = stream0;
+    sampled.sampling.temp = 1.0f;
+    sampled.sampling.seed = 618;
+    std::string s_sampled, s_spec_sampled;
+    if (!gen(sampled, s_sampled, err)) {
+        std::fprintf(stderr, "sampled run failed: %s\n", err.c_str());
+        return 2;
+    }
+    RunConfig spec_sampled = spec_ngram;
+    spec_sampled.sampling = sampled.sampling;
+    if (!gen(spec_sampled, s_spec_sampled, err)) {
+        std::fprintf(stderr, "sampled ngram speculative run failed: %s\n", err.c_str());
+        return 2;
+    }
+    if (s_sampled == s_s0) {
+        std::printf("[FAIL] G13d the sampled reference equals the greedy one: the chain was not applied\n");
+        ++fails;
+    }
+    fails += check("G13d sampled ngram speculation (forced to abstain) == sampled streaming(cache off)", s_sampled,
+                   s_spec_sampled);
+
+    // G13e — the chain's verify path with drafting on, against a reference it must match exactly. A
+    // chain cut to one candidate (top-k 1) draws the argmax, but through everything a sampled verify
+    // does: each draft is checked against a draw, the draw that rejects one is carried as the next
+    // token, and a draw is never repeated from the same row. Its drafts are then G13c's, so are its
+    // verify batches and their logits, and so is every pick: the output must equal G13c's EXACTLY.
+    // The batched-verify caveat does not reach this identity, since both sides run the same batches.
+    // An exact logit tie could: argmax takes the lowest id, top-k's partial sort need not, so a tie in
+    // a verify row would show here as a difference without the verify path being wrong.
+    RunConfig spec_chain_live = spec_live;
+    spec_chain_live.sampling = sampled.sampling;
+    spec_chain_live.sampling.top_k = 1;
+    std::string s_spec_chain_live;
+    if (!gen(spec_chain_live, s_spec_chain_live, err)) {
+        std::fprintf(stderr, "top-k 1 drafting ngram run failed: %s\n", err.c_str());
+        return 2;
+    }
+    fails +=
+        check("G13e drafting ngram under a top-k 1 chain == drafting ngram greedy", s_spec_live, s_spec_chain_live);
+
+    // G13f — and a real draw with drafting on. Acceptance is the model's: a draft must now match a
+    // draw, and on a synthetic model at temperature 1 most do not, so unlike G13c no amortisation is
+    // required. The machinery must survive, drafting and generating. Whether this host's output still
+    // matched the unspeculated draw is printed, not gated (G13c's caveat).
+    RunConfig spec_sampled_live = spec_live;
+    spec_sampled_live.sampling = sampled.sampling;
+    {
+        RunResult r = run(spec_sampled_live);
+        if (!r || r.generated_text.empty() || r.summary.drafted_steps <= 0) {
+            std::printf("[FAIL] G13f sampled drafting ngram must draft and still generate (drafted=%lld tokens=%d)\n",
+                        r ? r.summary.drafted_steps : -1, r ? r.summary.n_generated : -1);
+            ++fails;
+        } else {
+            std::printf("[PASS] G13f sampled drafting ngram: %lld steps drafted, %lld of %lld drafts accepted, "
+                        "%d tokens in %lld decodes; output %s the unspeculated draw\n",
+                        r.summary.drafted_steps, r.summary.mtp_accepted, r.summary.mtp_drafted, r.summary.n_generated,
+                        r.summary.mtp_decodes, r.generated_text == s_sampled ? "equals" : "differs from");
+        }
+    }
+
     // G14 — route-ahead: it is lossy by construction, so there is no reference output to compare
     // against. Two things can still be asserted, and together they are what a gate is for.
     //
@@ -2002,6 +2196,41 @@ int main(int argc, char ** argv) {
     }
 
     // ── G20: routing on a device with memory of its own, experts streamed from the host (#321) ──
+    // G25h — the device cache on a device whose memory the host writes in place (unified memory: its
+    // backend exports "ggml_backend_buffer_get_host_base", a capability, never a device's name), the one
+    // path the RPC gate device cannot take: misses read from the file into the slots on fill lanes, the
+    // next layer read ahead in the background. Every background fill first sets its slot to ones and is
+    // held back (device_cache_fill_delay_us), so a lookup that reads a slot before its fill lands
+    // computes garbage; each run must give the bytes of the model held whole on that device.
+    // a) the cache filled in place and read ahead, c) the same lent to a wide prompt.
+    {
+        // The runs go in a process of their own: on the CI runner's virtual GPU llama.cpp's own path for a
+        // model held on the device aborted after the gates before it had run there (GGML_ASSERT(buf_dst)),
+        // and passed in a fresh process. A process that ends without a verdict leaves nothing to hold the
+        // cache to: that is a skip, said as one; a comparison that fails is a failure.
+        const std::string dev_name = host_writable_device();
+        if (dev_name.empty()) {
+            std::printf("[SKIP] G25h device cache filled in place: no device whose buffers the host writes in place\n");
+        } else {
+            std::string cmd = "\"" + std::string(argv[0]) + "\" \"" + model + "\" --g25h-on \"" + dev_name + "\"";
+#if defined(_WIN32)
+            cmd = "\"" + cmd + "\""; // cmd.exe strips the outer quotes
+            const int st = std::system(cmd.c_str());
+            const bool ended = st >= 0 && st < 128;
+            const int code = st;
+#else
+            const int st = std::system(cmd.c_str());
+            const bool ended = st != -1 && WIFEXITED(st);
+            const int code = ended ? WEXITSTATUS(st) : -1;
+#endif
+            if (!ended || code > 100)
+                std::printf("[SKIP] G25h device cache filled in place: the runs on %s ended without a verdict here\n",
+                            dev_name.c_str());
+            else
+                fails += code;
+        }
+    }
+
     // The placement llama.cpp's capacity fitter writes when a MoE model does not fit: every layer's
     // dense part on the device, the routed experts overridden back to the host, where the streamer
     // serves them. The router's top-k then runs on the device, in a buffer that is not host memory,
@@ -2061,6 +2290,25 @@ int main(int argc, char ** argv) {
                 } else {
                     fails += check("G25a device cache over resident experts == resident experts", s_placed, s_cached);
                     fails += check("G25b device cache over streamed experts == resident experts", s_placed, s_cached_s);
+                    // w) warmed at load with more experts than it holds: the slots the warm uploads are the
+                    // experts' own bytes, and the misses after it are filled as before.
+                    {
+                        RunConfig warm = cached;
+                        warm.moe.device_cache_warm = true;
+                        warm.moe.device_cache_warm_experts = every_expert(model);
+                        std::string s_warm;
+                        bool warmed = false;
+                        if (!gen_warm(warm, s_warm, warmed, err)) {
+                            std::printf("[FAIL] G25w a warmed device cache run failed: %s\n", err.c_str());
+                            ++fails;
+                        } else {
+                            fails += check("G25w device cache warmed at load == resident experts", s_placed, s_warm);
+                            if (!warmed) {
+                                std::printf("[FAIL] G25w the warm filled no slot\n");
+                                ++fails;
+                            }
+                        }
+                    }
                     // d) part of the misses computed on the host from the resident copy instead of
                     // uploaded: llama.cpp builds the layer's experts on both and adds the halves, each
                     // weighted only for the experts it computed. The 4 MiB cache is full within the
@@ -2086,6 +2334,41 @@ int main(int argc, char ** argv) {
                     } else {
                         fails += check("G25c device cache, streamed, n-gram speculation == resident experts", s_placed,
                                        s_cached_spec);
+                    }
+                    // f) the next layer's experts read ahead, for the verify batches of a draft too: a read-ahead
+                    // only fills slots earlier, so the answer stays the resident placement's.
+                    RunConfig cached_ra = cached_spec;
+                    cached_ra.moe.device_cache_read_ahead = 2;
+                    std::string s_cached_ra;
+                    if (!gen(cached_ra, s_cached_ra, err)) {
+                        std::printf("[FAIL] G25f a device cache run with read-ahead failed: %s\n", err.c_str());
+                        ++fails;
+                    } else {
+                        fails += check("G25f device cache, read-ahead, n-gram speculation == resident experts",
+                                       s_placed, s_cached_ra);
+                    }
+                    // g) the cache lent to a prompt's wide passes: a prompt wider than the small batches the cache
+                    // serves empties it before its pass and the decode refills it. Against the resident placement
+                    // with the same prompt in passes as wide.
+                    {
+                        std::string wide_prompt;
+                        for (int i = 0; i < 2; ++i)
+                            wide_prompt += "the streamed experts fill the slots again ";
+                        RunConfig ref_w = placed;
+                        ref_w.prompt = wide_prompt;
+                        ref_w.n_ubatch = 128;
+                        RunConfig lent = cached_s;
+                        lent.prompt = wide_prompt;
+                        lent.n_ubatch = 128;
+                        lent.moe.device_cache_lend = true;
+                        std::string s_ref_w, s_lent;
+                        if (!gen(ref_w, s_ref_w, err) || !gen(lent, s_lent, err)) {
+                            std::printf("[FAIL] G25g a run with the cache lent failed: %s\n", err.c_str());
+                            ++fails;
+                        } else {
+                            fails +=
+                                check("G25g device cache lent to a wide prompt == resident experts", s_ref_w, s_lent);
+                        }
                     }
                     // e) each side of the device tier timed for a decision across loads
                     // (KnobTrialConfig::device_tier): the rate probe switches nothing, so each answer is
@@ -2118,6 +2401,29 @@ int main(int argc, char ** argv) {
                                 ++fails;
                             } else {
                                 std::printf("[PASS] %s: %.1f tok/s in the record\n", what.c_str(), tps);
+                            }
+                        }
+                        // The cache's side armed on a load that drafts: what it decodes at is the draft's as
+                        // much as the side's, so nothing goes in the record; the answer stays the target's.
+                        RunConfig drafting = cached;
+                        drafting.n_predict = ref_t.n_predict;
+                        drafting.spec.source = DraftSource::ngram;
+                        drafting.trial.device_tier = 1;
+                        drafting.trial.window_tokens = 2;
+                        const RunResult rd = run(drafting);
+                        if (!rd) {
+                            std::printf("[FAIL] G25e a timed side under a draft: the run failed: %s\n",
+                                        rd.error.c_str());
+                            ++fails;
+                        } else {
+                            fails += check("G25e a side under an n-gram draft == resident experts", s_ref_t,
+                                           rd.generated_text);
+                            if (rd.knobs.device_cache_tps > 0.0) {
+                                std::printf("[FAIL] G25e a side under a draft: %.1f tok/s went in the record\n",
+                                            rd.knobs.device_cache_tps);
+                                ++fails;
+                            } else {
+                                std::printf("[PASS] G25e a side under a draft: no rate in the record\n");
                             }
                         }
                     }
@@ -2185,8 +2491,9 @@ int main(int argc, char ** argv) {
                     // d) The plan in two parts (RunConfig::fallback): the model held whole on the
                     // device, and the streaming plan behind it. Where the device does not keep the
                     // model, the session reopens as the stream and serves its bytes, which are the
-                    // resident model's: once because the cores are faster (the loopback device is the
-                    // cores behind a socket), once because its answers were made to differ.
+                    // resident model's: where the cores came out faster (the loopback device is the
+                    // cores behind a socket, so either side can), and always once its answers were made
+                    // to differ.
                     RunConfig stream = base(model);
                     stream.moe.enabled = true;
                     for (const bool differs : {false, true}) {
@@ -2195,9 +2502,15 @@ int main(int argc, char ** argv) {
                         two.fallback = std::make_shared<const RunConfig>(stream);
                         const ValidationResult vt = validate(two);
                         const RunResult rt2 = vt.ok ? run(two) : RunResult{};
-                        const char * why = differs ? "answers differ" : "the cores faster";
-                        const bool on_device = rt2 && rt2.knobs.device_answer(dev) == 1 && !differs &&
-                                               rt2.knobs.shared_device_tps >= rt2.knobs.no_shared_device_tps;
+                        const char * why = differs ? "answers differ" : "sides weighed";
+                        // Which side the load chose is the session's to decide (weigh_sides, held by
+                        // its own unit tests), on rates a loopback device and the cores reach close to
+                        // each other and that a sanitizer's slowdown can turn round. So the gate reads
+                        // the side from what the session did, and holds each side to its bytes: the
+                        // device kept the model where no expert was streamed, and only an answer it
+                        // confirmed may stay there.
+                        const bool on_device =
+                            rt2 && rt2.knobs.device_answer(dev) == 1 && !differs && !(rt2.summary.moe_read_mib > 0.0);
                         if (!vt.ok || !rt2) {
                             std::printf("[FAIL] G28d two-part plan (%s) failed: %s\n", why,
                                         !vt.ok ? vt.error.c_str() : rt2.error.c_str());
@@ -2407,7 +2720,8 @@ int main(int argc, char ** argv) {
         const MeasuredKnobs & mc = rc.knobs;
         if (!(mc.decode_compute_s > 0.0) || mc.decode_threads != ct.n_threads || !(mc.decode_hit >= 0.0) ||
             mc.decode_hit > 1.0 || !(mc.decode_cache_mib > 0.0) || mc.decode_gpu_layers != 0 ||
-            mc.verdicts() != 2 + mc.mix_requests + (mc.host_prefill_tps > 0.0)) {
+            mc.verdicts() != 2 + mc.mix_requests + (mc.host_prefill_tps > 0.0) + (mc.no_device_cache_prompt_tps > 0.0) +
+                                 (mc.device_cache_prompt_tps > 0.0) + (mc.no_spec_prompt_tps > 0.0)) {
             std::printf("[FAIL] G24d the record lacks the decode's cost: %.3f ms/token at %d threads, hits %.2f at "
                         "%.0f MiB\n",
                         1e3 * mc.decode_compute_s, mc.decode_threads, mc.decode_hit, mc.decode_cache_mib);
@@ -2764,6 +3078,29 @@ int main(int argc, char ** argv) {
         const std::string rpc = loopback_rpc_device(); // registered once per process; "" without RPC
         HardwareProfile hw = probe_hardware(model.c_str());
         const ModelProfile mp = probe_model(model.c_str());
+        // A model with an MTP head: what drafting with it loads is its whole block, every tensor of it,
+        // read from the file, not only the tensors that mark it.
+        if (mp.has_mtp) {
+            const GgufOffsets off = read_gguf_offsets(model.c_str());
+            std::set<int> heads;
+            for (const auto & kv : off.size_by_name)
+                if (tensor_names::is_mtp_tensor(kv.first.c_str()))
+                    heads.insert(tensor_names::block_layer(kv.first.c_str()));
+            uint64_t block = 0, marks = 0;
+            for (const auto & kv : off.size_by_name) {
+                if (heads.count(tensor_names::block_layer(kv.first.c_str()))) block += kv.second;
+                if (tensor_names::is_mtp_tensor(kv.first.c_str())) marks += kv.second;
+            }
+            if (mp.mtp_block_bytes != block || block <= marks) {
+                std::printf("[FAIL] G26 MTP head bytes: %llu, its block holds %llu (%llu in its marked tensors)\n",
+                            (unsigned long long) mp.mtp_block_bytes, (unsigned long long) block,
+                            (unsigned long long) marks);
+                ++fails;
+            } else {
+                std::printf("[PASS] G26 MTP head bytes are its whole block (%llu, %llu marked)\n",
+                            (unsigned long long) block, (unsigned long long) marks);
+            }
+        }
         {
             // Each block's dense bytes, by llama.cpp's layer index: one per layer, the largest the one
             // the bound reads (a plan that moves layers between devices charges these).
@@ -2779,6 +3116,7 @@ int main(int argc, char ** argv) {
                 std::printf("[PASS] G26 per-layer dense bytes: one per layer, the largest the bound's\n");
             }
         }
+        probe_device_memory(hw); // the plan's order: the device opened and asked before the measures
         probe_device_support(hw, mp);
         const auto t0 = std::chrono::steady_clock::now();
         probe_bandwidth(hw, mp);

@@ -99,7 +99,7 @@ struct LiveCard: View {
                         if !t.finished {
                             Figure(value: t.cacheHitPct < 0 ? "no cache" : "\(Int(t.cacheHitPct.rounded()))%",
                                    label: "Found in memory. Now, of the parts each token needs"
-                                       + (t.cacheBudgetMiB > 0 ? " · cache \(ByteText.mib(t.cacheBudgetMiB))" : ""))
+                                       + (t.cacheBudgetMiB > 0 ? ", cache \(ByteText.mib(t.cacheBudgetMiB))" : ""))
                         }
                         Figure(value: b.cpuBusyPct >= 0 ? String(format: "%.0f%%", b.cpuBusyPct) : "–", label: "CPU busy")
                         Figure(value: b.faultsPerToken >= 0 ? String(format: "%.1f", b.faultsPerToken) : "–", label: "faults / token")
@@ -129,6 +129,16 @@ struct LiveCard: View {
             ("Found in memory", d.cacheHitPct < 0 ? "no cache" : "\(Int(d.cacheHitPct.rounded())) of every 100 parts"),
             ("Read from disk", t.readMiB >= 0 ? ByteText.mib(t.readMiB) : "–"),
         ]
+        // The cache's own account, which a field report could only read from the command line.
+        if t.cacheBudgetMiB > 0 && t.cacheResidentMiB >= 0 {
+            rows.append(("Cache in memory", "\(ByteText.mib(t.cacheResidentMiB)) of \(ByteText.mib(t.cacheBudgetMiB))"))
+        }
+        if t.cacheBudgetMiB > 0 && t.cacheRereadsPerToken >= 0 {
+            rows.append(("Read again", "\(TurnFigures.fixed(t.cacheRereadsPerToken, 1)) parts per token"))
+        }
+        if t.readMiB > 0 && t.avgFlashWaitMs >= 0 {
+            rows.append(("Waiting for disk", "\(TurnFigures.fixed(t.avgFlashWaitMs, 0)) ms per token"))
+        }
         if d.mtpDrafted > 0 { rows.append(("Guesses kept", "\(d.mtpAccepted) of \(d.mtpDrafted) guesses")) }
         return VStack(alignment: .leading, spacing: Grid.s) {
             Text("Last answer").font(.ui(16, weight: .semibold)).foregroundStyle(Palette.text)
@@ -173,7 +183,7 @@ struct TimeSplit: View {
             }
             .frame(height: 12)
             .background(Palette.surface2)
-            .clipShape(Capsule())
+            .clipShape(RoundedRectangle(cornerRadius: 2))
             .accessibilityElement()
             .accessibilityLabel(shares.map { "\(Self.name($0.key)) \($0.pct)%" }.joined(separator: ", "))
             ForEach(shares, id: \.key) { s in
@@ -221,7 +231,7 @@ struct RecordRow: View {
             Image(systemName: "chevron.right").foregroundStyle(Palette.muted)
         }
         .padding(12)
-        .box(lifted: false)
+        .box()
     }
 }
 
@@ -294,7 +304,7 @@ struct RecordView: View {
             ForEach(Array(f.summaries.enumerated()), id: \.offset) { i, s in
                 Text(["turn \(s["turn"] ?? "\(i + 1)")", s["tok/s"].map { "\($0) tok/s" }, s["tokens"].map { "\($0) tok" },
                       s["prefill_s"].map { "prefill \($0) s" }, s["cache_hit_pct"].map { "cache \($0)%" },
-                      s["cancelled"] != nil ? "stopped" : nil].compactMap { $0 }.joined(separator: " · "))
+                      s["cancelled"] != nil ? "stopped" : nil].compactMap { $0 }.joined(separator: ", "))
                     .font(.ui(13)).foregroundStyle(Palette.text)
             }
         }

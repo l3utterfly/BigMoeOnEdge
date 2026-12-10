@@ -58,6 +58,10 @@ struct ComputeDevice {
     // plan arms a device by.
     std::string name;
     std::string description; //
+    // The registry the device came from, by its own name (ggml_backend_reg_name: "CUDA", "Vulkan",
+    // "Metal", ...): which backend drives it, as the backend declares it. Shown to a person beside
+    // the device, never read by a rule.
+    std::string backend;
     // Which physical device this is, as the backend reports it (ggml_backend_dev_props::device_id:
     // the PCI bus id for a PCI device), empty when the backend does not say. Two backends that
     // drive the same card - CUDA and Vulkan on one NVIDIA board, HIP and Vulkan on one AMD board -
@@ -82,7 +86,9 @@ struct ComputeDevice {
     // Set once this device's facts came from such a probe (or its failure): the probes that run in
     // this process then leave it alone, which is the whole point of having asked elsewhere.
     bool probed_out_of_process = false;
-    bool probe_here() const { return !probed_out_of_process; }
+    // Whether the probes of this process may ask this device anything: not one asked elsewhere, and
+    // not one found unusable, wherever that was found (a device that did not open here is No too).
+    bool probe_here() const { return !probed_out_of_process && usable != Tri::No; }
 
     // Whether this device's memory IS the host's — one physical pool, so moving a tensor onto it
     // frees nothing and the capacity tier is inert, leaving only bandwidth to win.
@@ -105,6 +111,25 @@ struct ComputeDevice {
     bool has_own_memory() const { return shares_host_memory == Tri::No; }
     // True where the device's memory is, or must be assumed to be, the host's.
     bool reads_host_memory() const { return shares_host_memory != Tri::No; }
+
+    // Memory a device that reads the host's has besides it: a region set aside for the device before
+    // the operating system counted what the machine has (the frame buffer firmware reserves for an
+    // integrated GPU), so the host's figures leave it out. A device can therefore hold both: what it
+    // puts there takes nothing from the host's pool, and the rest of what it holds is the host's. So
+    // this is not the opposite of `shares_host_memory`, which stays what it is for everything that
+    // memory is read through (host buffers, rebinding, the prefill); it is extra room, and only for
+    // what a device keeps in buffers of its own. 0 where there is none or nothing established it,
+    // which leaves the device exactly the host's memory: the reading that cannot overcommit.
+    // Meaningless on a device with memory of its own, whose `memory_total` already is all of it.
+    uint64_t private_memory_total = 0;
+    // What of it is free when it was read, in the whole buffers the backend allocates there: what a
+    // device can actually put in it, and so the only part any rule credits.
+    uint64_t private_memory_free = 0;
+    // The largest single buffer this device's backend allocates (its buffer type's max size, as ggml
+    // reports it). What must be one buffer fits only under it: the expert cache a prompt's passes
+    // borrow is bound inside the compute buffer, and a backend that allocates its compute buffer in
+    // smaller pieces keeps that cache in memory of its own beside them. 0 where it was not read.
+    uint64_t buffer_max_bytes = 0;
 
     // Whether the buffers this device allocates are held reclaim-exempt, and so come out of the
     // same total the dense set and the expert cache are locked against. Where they are, a device
@@ -313,6 +338,11 @@ struct HardwareProfile {
     // limit, and it is the one number every sizing rule here reads.
     uint64_t residency_budget = 0;
     uint64_t memory_total = 0; // for the rationale, and for margins expressed as a fraction
+    // The physical memory installed, as the firmware reports it, 0 where it cannot be read. Not a
+    // sizing figure: the operating system counts `memory_total`, and what lies between the two is
+    // what was set aside before it counted. That gap is the evidence a device's private memory
+    // (ComputeDevice::private_memory_total) is measured against.
+    uint64_t memory_installed = 0;
 
     // What happens to our anonymous buffers under pressure. Decides how the dense set is held, and the margin.
     Overflow anon_overflow = Overflow::Unknown;
@@ -411,6 +441,12 @@ struct HardwareProfile {
     double gate_gemv_int8_us = 0.0;
 
     std::vector<ComputeDevice> devices;
+    // The other backends of a card a device in `devices` already drives (the same physical_id), set
+    // apart by the planner before its rules run (one_backend_per_card, bmoe/backend_choice.h):
+    // llama.cpp runs one backend per card, so a rule that weighed both counted the card twice. Only
+    // the prefill device, which llama.cpp is handed by name and which then runs on its own, still
+    // looks here. Empty in a profile the probes return.
+    std::vector<ComputeDevice> other_backends;
 
     // What this BUILD could see, which bounds what the machine appears to have. A backend that was
     // not compiled in and was not found beside the executable enumerates no device, so an empty

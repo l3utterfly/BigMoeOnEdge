@@ -63,16 +63,15 @@ final class SetupTests: XCTestCase {
 
     func testTheFactsLineSaysOnlyWhatIsKnown() {
         XCTAssertEqual(Setup.facts(ramMiB: 12 * 1024, threads: 8, gpus: ["Apple GPU"]),
-                       "12 GiB of memory · 8 processor threads · Apple GPU")
+                       "12 GiB of memory, 8 processor threads, Apple GPU")
         XCTAssertEqual(Setup.facts(ramMiB: 0, threads: 6, gpus: []), "6 processor threads")
     }
 
     func testTheWelcomeLineIsTheStateUntilAModelIsReady() {
         typealias I = StatusWords.Input
-        XCTAssertEqual(StatusWords.say(I(reachable: true, engine: .empty), greet: true).text, "No model loaded")
-        XCTAssertEqual(StatusWords.say(I(reachable: true, engine: .loading), greet: true).text, "Loading the model…")
-        XCTAssertEqual(StatusWords.say(I(reachable: true, engine: .ready), greet: true).text,
+        XCTAssertEqual(StatusWords.say(I(reachable: true, engine: .empty)).text, "No model loaded")
+        XCTAssertEqual(StatusWords.say(I(reachable: true, engine: .loading)).text, "Loading the model…")
+        XCTAssertEqual(StatusWords.say(I(reachable: true, engine: .ready)).text,
                        "Private: everything stays on this phone.")
-        XCTAssertEqual(StatusWords.say(I(reachable: true, engine: .ready)).text, "Ready")
     }
 }

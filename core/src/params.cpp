@@ -1,6 +1,7 @@
 #include "bmoe/params.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -297,6 +298,36 @@ std::vector<ParamDesc> build() {
         t.push_back(d);
     }
     {
+        ParamDesc d = row("reasoning-effort", "Reasoning effort", G::Generation, L::Advanced,
+                          "How hard a reasoning model thinks, passed to the chat template as `reasoning_effort`. "
+                          "Templates that read it use it, others ignore it. Empty: the template's default. "
+                          "none or off turns thinking off; any other value turns it on.");
+        d.type = ParamType::Text;
+        d.value_hint = "LEVEL";
+        d.scope = ParamScope::Request;
+        bind_string(d, [](RunConfig & c) -> std::string & { return c.reasoning_effort; });
+        d.details = "The levels are the model's own (low, medium, high and the like, as its card says). A model "
+                    "whose template reads no level thinks the same at any value; use the reasoning budget to "
+                    "bound how long it thinks instead.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("reasoning-budget", "Reasoning budget", G::Generation, L::Advanced,
+                          "Most tokens a reasoning span may take before it is closed and the model answers. The "
+                          "span is the one the model's chat template declares. -1 = no limit, 0 = no reasoning "
+                          "tokens.");
+        d.value_hint = "N";
+        d.scope = ParamScope::Request;
+        bounds(d, RunConfig::reasoning_budget_unlimited, RunConfig::tokens_max, "tokens");
+        special(d, "-1", "no limit");
+        special(d, "0", "no reasoning tokens");
+        bind_int(d, [](RunConfig & c) -> int & { return c.reasoning_budget; });
+        d.details = "A thinking model can spend a whole answer's budget reasoning. A budget cuts the reasoning "
+                    "where it runs out and makes the model answer from what it has, which is faster and can be "
+                    "less careful. A model without a reasoning span ignores it.";
+        t.push_back(d);
+    }
+    {
         ParamDesc d = row("ctx-size", "Context", G::Generation, L::Basic,
                           "Context size in tokens. The KV cache and the compute buffers are reserved for it, "
                           "so a larger context takes RAM from the expert cache.");
@@ -447,6 +478,59 @@ std::vector<ParamDesc> build() {
                     "new one each run.";
         t.push_back(d);
     }
+    // The penalties a request may set (RequestSampling), as the defaults for one that sets none. No
+    // typical range: the right one is the model's, from its card.
+    {
+        ParamDesc d = row("presence-penalty", "Presence penalty", G::Sampling, L::Advanced,
+                          "Lowers each token already in the penalty window by this much, however often it "
+                          "appeared. 0 is off.");
+        d.type = ParamType::Float;
+        d.value_hint = "F";
+        bounds(d, -SamplingConfig::penalty_max, SamplingConfig::penalty_max);
+        special(d, "0", "off");
+        bind_float(d, [](RunConfig & c) -> float & { return c.sampling.presence_penalty; });
+        d.details = "Some model cards recommend one against a model repeating itself. It applies at any Temperature, "
+                    "to every request that sends no penalty of its own; a request's own value wins.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("frequency-penalty", "Frequency penalty", G::Sampling, L::Advanced,
+                          "Lowers each token in the penalty window by this much for every time it appeared. 0 is off.");
+        d.type = ParamType::Float;
+        d.value_hint = "F";
+        bounds(d, -SamplingConfig::penalty_max, SamplingConfig::penalty_max);
+        special(d, "0", "off");
+        bind_float(d, [](RunConfig & c) -> float & { return c.sampling.frequency_penalty; });
+        d.details = "Like the presence penalty, but it grows with each repeat. It applies at any Temperature, to every "
+                    "request that sends no penalty of its own; a request's own value wins.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("repeat-penalty", "Repeat penalty", G::Sampling, L::Advanced,
+                          "Divides the score of each token in the penalty window by this. 1 is off.");
+        d.type = ParamType::Float;
+        d.value_hint = "F";
+        bounds(d, SamplingConfig::repeat_penalty_min, SamplingConfig::repeat_penalty_max);
+        special(d, "1", "off");
+        bind_float(d, [](RunConfig & c) -> float & { return c.sampling.repeat_penalty; });
+        d.details =
+            "llama.cpp's older penalty, which some model cards give instead of the presence penalty. It applies "
+            "at any Temperature, to every request that sends no penalty of its own; a request's own value wins.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("repeat-last-n", "Penalty window", G::Sampling, L::Advanced,
+                          "How many recent tokens, the prompt's included, the penalties look back over.");
+        d.value_hint = "N";
+        at_least(d, SamplingConfig::penalty_last_n_ctx, "tokens");
+        special(d, std::to_string(SamplingConfig::penalty_last_n_ctx), "whole context");
+        special(d, "0", "penalties off");
+        bind_int(d, [](RunConfig & c) -> int & { return c.sampling.penalty_last_n; });
+        d.details = std::to_string(SamplingConfig::penalty_last_n_default) +
+                    " is llama.cpp's default. A loop that repeats whole paragraphs is longer than that; the whole "
+                    "context catches it. A request that sends no window of its own uses this one.";
+        t.push_back(d);
+    }
 
     // ── streaming ────────────────────────────────────────────────────────────────────
     {
@@ -463,7 +547,7 @@ std::vector<ParamDesc> build() {
     }
     {
         ParamDesc d = row("device-cache-mb", "Device expert cache", G::Cache, L::Experimental,
-                          "EXPERIMENTAL: Compute the streamed experts on the device the layers are on, from a cache "
+                          "Compute the streamed experts on the device the layers are on, from a cache "
                           "of this many MiB in its memory. 0 is off. Needs the layers on that device and the experts "
                           "kept on the host.");
         d.value_hint = "N";
@@ -475,8 +559,19 @@ std::vector<ParamDesc> build() {
         t.push_back(d);
     }
     {
+        ParamDesc d = row("device-cache-headroom-mb", "Device cache headroom", G::Cache, L::Experimental,
+                          "With a device expert cache: MiB its device keeps free beyond the buffers a context "
+                          "accounts for, for the memory the backend holds after a context is freed. Set by "
+                          "the hardware planner from what an earlier load measured.");
+        d.value_hint = "N";
+        at_least(d, 0, "MiB");
+        special(d, "0", "nothing beyond the accounted buffers");
+        bind_int(d, [](RunConfig & c) -> int & { return c.moe.device_cache_headroom_mb; });
+        t.push_back(d);
+    }
+    {
         ParamDesc d = row("expert-host-buffer", "Experts in a device's host memory", G::Cache, L::Experimental,
-                          "EXPERIMENTAL: With a device expert cache over resident experts, keep a copy of the experts "
+                          "With a device expert cache over resident experts, keep a copy of the experts "
                           "in this device's own host memory (its backend's), which it uploads from faster where it "
                           "can lock it. Takes the experts' size in RAM again. Empty is off.");
         d.type = ParamType::Text;
@@ -486,7 +581,7 @@ std::vector<ParamDesc> build() {
     }
     {
         ParamDesc d = row("device-cache-cpu-share", "Device cache misses on the CPU", G::Cache, L::Experimental,
-                          "EXPERIMENTAL: With a device expert cache, the share of its misses the CPU computes from the "
+                          "With a device expert cache, the share of its misses the CPU computes from the "
                           "host's copy instead of uploading them to the device, once the cache is full. 0 uploads "
                           "every miss; below 1 the cache keeps learning which experts are hot.");
         d.type = ParamType::Float;
@@ -496,6 +591,74 @@ std::vector<ParamDesc> build() {
         bind_float(d, [](RunConfig & c) -> float & { return c.moe.device_cache_cpu_share; });
         d.details = "Experimental: with a graphics card's expert cache, lets the processor compute part of the "
                     "experts the card does not hold, instead of sending them over. 0 is off.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("device-cache-fill-lanes", "Device cache fill lanes", G::Cache, L::Experimental,
+                          "With a device expert cache in memory the host writes in place (unified "
+                          "memory), read its misses from the model file straight into the cache on this many "
+                          "lanes instead of copying them from the mapping. 0 copies.");
+        d.value_hint = "N";
+        bounds(d, 0, MoeStreamConfig::io_threads_max, "lanes");
+        special(d, "0", "off");
+        bind_int(d, [](RunConfig & c) -> int & { return c.moe.device_cache_fill_lanes; });
+        d.details = "Experimental: on a machine whose graphics share the main memory, reads the experts the cache "
+                    "misses straight from the model file into it. 0 is off.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("device-cache-fill-delay-us", "Device cache fill delay", G::Diagnostics, L::Debug,
+                          "debug: Every fill of the device expert cache started in the background (the "
+                          "read-ahead) fills its slot with ones and waits this many microseconds before it "
+                          "reads, so a lookup that reads a slot before its fill lands shows in the output. 0 is "
+                          "off; not for a real run.");
+        d.value_hint = "US";
+        bounds(d, 0, MoeStreamConfig::device_cache_fill_delay_us_max, "us");
+        special(d, "0", "off");
+        bind_int(d, [](RunConfig & c) -> int & { return c.moe.device_cache_fill_delay_us; });
+        t.push_back(d);
+    }
+    {
+        ParamDesc d =
+            row("device-cache-lend", "Device cache lent to prompts", G::Cache, L::Experimental,
+                "Keep the device expert cache in the compute buffer, past what the answer's "
+                "passes use, and lend it to a prompt's wide passes: the cache empties before each and refills "
+                "after. Needs a device cache and no misses on the CPU.");
+        d.type = ParamType::Bool;
+        d.flag.clear();
+        d.switches = {{"--device-cache-lend", "true"}, {"--no-device-cache-lend", "false"}};
+        bind_bool(d, [](RunConfig & c) -> bool & { return c.moe.device_cache_lend; });
+        d.details = "Experimental: the graphics card's expert cache and the room a long prompt needs share one "
+                    "piece of memory.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d =
+            row("device-cache-warm", "Device cache warmed at load", G::Cache, L::Experimental,
+                "Fill the device expert cache at load with the experts this model's own routing record "
+                "decoded most often, hottest first, so a short session does not upload them on first use. "
+                "Set by the hardware planner where the record says the cache's cold misses are first touches; "
+                "needs the record, which --auto reads.");
+        d.type = ParamType::Bool;
+        d.flag.clear();
+        d.switches = {{"--device-cache-warm", "true"}, {"--no-device-cache-warm", "false"}};
+        bind_bool(d, [](RunConfig & c) -> bool & { return c.moe.device_cache_warm; });
+        d.details = "Experimental: the graphics card's expert cache starts with what this model used most last "
+                    "time.";
+        t.push_back(d);
+    }
+    {
+        ParamDesc d =
+            row("device-cache-read-ahead", "Device cache read-ahead", G::Cache, L::Experimental,
+                "With a device expert cache, the experts per token of the next layer, "
+                "named by its router on this layer's input, that are brought into the cache while this "
+                "layer computes, for every batch the cache serves (a draft's verify batch too), where the host "
+                "writes the cache in place. 0 is off.");
+        d.value_hint = "N";
+        bounds(d, 0, MoeStreamConfig::device_cache_read_ahead_max, "experts");
+        special(d, "0", "off");
+        bind_int(d, [](RunConfig & c) -> int & { return c.moe.device_cache_read_ahead; });
+        d.details = "Experimental: guesses the next layer's experts and fetches them early. 0 is off.";
         t.push_back(d);
     }
     {
@@ -575,6 +738,32 @@ std::vector<ParamDesc> build() {
         bounds(d, -1, 1, "side");
         special(d, "-1", "off");
         bind_int(d, [](RunConfig & c) -> int & { return c.trial.shared_device_side; });
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("trial-spec", "Measure the draft", G::Speculation, L::Experimental,
+                          "Time the decode of this load's side of whether and with which draft the model drafts, "
+                          "where a verify's reads stay in memory (the model held whole, or a device expert cache "
+                          "that holds a verify), to be compared across loads: 1 with the model's own head "
+                          "(--mtp), 2 with a draft model (--drafter), 0 without a draft. -1 times none. Changes no "
+                          "output beyond what the draft itself does; the plan sets it on a load that serves a "
+                          "side not yet measured on this machine.");
+        d.value_hint = "N";
+        bounds(d, -1, KnobTrialConfig::spec_side_drafter, "side");
+        special(d, "-1", "off");
+        bind_int(d, [](RunConfig & c) -> int & { return c.trial.spec_side; });
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("trial-expert-host-buffer", "Measure the experts' copy", G::Cache, L::Experimental,
+                          "Time the decode of this load's side of where the device expert cache's misses upload "
+                          "from, to be compared across loads: 1 with --expert-host-buffer, 0 without. -1 times "
+                          "neither. Changes no output; the plan sets it on a load that serves a side not yet "
+                          "measured on this machine.");
+        d.value_hint = "N";
+        bounds(d, -1, 1, "side");
+        special(d, "-1", "off");
+        bind_int(d, [](RunConfig & c) -> int & { return c.trial.staging_side; });
         t.push_back(d);
     }
     {
@@ -689,7 +878,7 @@ std::vector<ParamDesc> build() {
     }
     {
         ParamDesc d = row("cache-ceil-mb", "Cache: ceiling", G::Cache, L::Advanced,
-                          "With the cache on auto: upper bound on the budget (0 = no cap).");
+                          "Upper bound on a cache sized for you, by auto or by the plan (0 = no cap).");
         d.value_hint = "N";
         at_least(d, 0, "MiB");
         special(d, "0", "no cap");
@@ -902,7 +1091,7 @@ std::vector<ParamDesc> build() {
         t.push_back(d);
     }
     {
-        ParamDesc d = row("device-list", "Device backends", G::Memory, L::Advanced,
+        ParamDesc d = row("device-list", "Device backends", G::Devices, L::Advanced,
                           "The devices llama.cpp may use, by name, separated by ','. Where two backends drive "
                           "one card (CUDA and Vulkan, HIP and Vulkan), --auto lists the one it measured faster; "
                           "empty leaves the choice to llama.cpp, which keeps the first registered.");
@@ -927,35 +1116,91 @@ std::vector<ParamDesc> build() {
         t.push_back(d);
     }
     {
-        ParamDesc d = row("devices", "Compute devices", G::Memory, L::Advanced,
-                          "Which compute devices llama.cpp may use. auto gives it all of them when a layer is "
-                          "placed on one and the CPU alone otherwise: a device left registered but unused "
-                          "still takes graph nodes, each one a boundary crossing (with streaming and nothing "
-                          "placed, none: the experts' ops stay on the CPU). The prefill device is named "
-                          "separately and is not affected.");
+        ParamDesc d = row("devices", "Writing the answer", G::Devices, L::Advanced,
+                          "Which devices write the answer beside the CPU: auto, all, cpu, or devices by name "
+                          "separated by ','. auto gives llama.cpp every device when a layer is placed on one and "
+                          "the CPU alone otherwise: a device left registered but unused still takes graph nodes, "
+                          "each one a boundary crossing (with streaming and nothing placed, none: the experts' "
+                          "ops stay on the CPU). Names are all, on those devices only (--device-list). Reading "
+                          "the prompt is set separately (--prefill-device).");
         d.form = true;
         d.type = ParamType::Choice;
-        d.value_hint = "auto|all|cpu";
-        bind_choice<DeviceUse>(d, [](RunConfig & c) -> DeviceUse & { return c.device_use; },
-                               {{DeviceUse::Auto, {"auto", "auto"}},
-                                {DeviceUse::All, {"all", "all"}},
-                                {DeviceUse::CpuOnly, {"cpu", "CPU only"}}});
-        d.details = "auto uses a device only when the plan places layers on it. The prompt's device is set separately.";
+        d.value_hint = "auto|all|cpu|NAMES";
+        d.device_choices = DeviceChoices::Answer;
+        const std::vector<std::pair<DeviceUse, ParamChoice>> uses = {{DeviceUse::Auto, {"auto", "auto"}},
+                                                                     {DeviceUse::All, {"all", "all"}},
+                                                                     {DeviceUse::CpuOnly, {"cpu", "CPU only"}}};
+        for (const auto & u : uses)
+            d.choices.push_back(u.second);
+        // Every device and some devices by name are one setting: a person picks "the processor and this
+        // card" in one place, not "all" here and a list in another. The list stays its own row too
+        // (device-list), which --auto sets where two backends drive one card.
+        d.get = [uses](const RunConfig & c) {
+            if (c.device_use == DeviceUse::All && !c.device_list.empty()) {
+                std::string s;
+                for (const std::string & n : c.device_list)
+                    s += (s.empty() ? "" : ",") + n;
+                return s;
+            }
+            for (const auto & u : uses)
+                if (u.first == c.device_use) return u.second.value;
+            return std::string();
+        };
+        d.set = [uses](RunConfig & c, const std::string & s, std::string & err) {
+            for (const auto & u : uses)
+                if (u.second.value == s) {
+                    c.device_use = u.first;
+                    return true;
+                }
+            std::vector<std::string> names;
+            for (size_t a = 0; !s.empty();) {
+                const size_t b = s.find(',', a);
+                names.push_back(s.substr(a, b == std::string::npos ? std::string::npos : b - a));
+                if (names.back().empty()) break;
+                if (b == std::string::npos) break;
+                a = b + 1;
+            }
+            if (names.empty() || names.back().empty()) {
+                err = "expects auto|all|cpu or device names separated by ',', got '" + s + "'";
+                return false;
+            }
+            c.device_use = DeviceUse::All;
+            c.device_list = std::move(names);
+            return true;
+        };
+        d.details = "Automatic uses a device only when the plan places part of the model on it. The processor "
+                    "alone leaves every other device idle; naming devices keeps the model to those.";
         t.push_back(d);
     }
 
     // ── prefill device ───────────────────────────────────────────────────────────────
     {
-        ParamDesc d = row("prefill-device", "Prefill device", G::Prefill, L::Experimental,
+        ParamDesc d = row("prefill-device", "Reading your message", G::Devices, L::Advanced,
                           "Run wide prefill graphs on this ggml device (e.g. HTP0, MTL0) while decode stays on "
                           "the CPU. With streaming the experts reach it through a two-layer arena. Not with "
                           "row streaming; with speculation, a verify narrower than --prefill-min-tokens. "
-                          "Empty is off.");
+                          "Empty or cpu is no prefill device, and under --auto keeps the planner from arming one: "
+                          "the prompt then runs where the answer does - on a machine whose cards hold layers "
+                          "they read it, otherwise the processor does.");
+        d.form = true;
         d.type = ParamType::Text;
-        d.value_hint = "D";
-        bind_string(d, [](RunConfig & c) -> std::string & { return c.prefill.device; });
-        d.details = "An NPU or GPU that reads long prompts faster than the CPU, while the answer is written on the "
-                    "CPU. The plan measures each device and picks the fastest that gives the same results.";
+        d.value_hint = "D|cpu";
+        d.device_choices = DeviceChoices::Prompt;
+        // None reads as the CPU, so a form shows the choice that says so rather than a blank one.
+        d.get = [](const RunConfig & c) { return c.prefill.device.empty() ? std::string("cpu") : c.prefill.device; };
+        d.set = [](RunConfig & c, const std::string & s, std::string &) {
+            std::string lower = s;
+            for (char & ch : lower)
+                ch = (char) std::tolower((unsigned char) ch);
+            // The CPU reads the prompt when no device does: naming it is naming none.
+            c.prefill.device = lower == "cpu" ? std::string() : s;
+            return true;
+        };
+        d.details = "An NPU or GPU that reads long prompts faster than the processor, while the answer is still "
+                    "written on the processor. It holds some memory of its own while it works, which the "
+                    "plan weighs; Automatic arms it only where it measured faster and giving the same results. "
+                    "Same as writing the answer gives the prompt no device of its own: where cards hold part of "
+                    "the model they read it, otherwise the processor does.";
         t.push_back(d);
     }
     {
@@ -1123,19 +1368,22 @@ std::vector<ParamDesc> build() {
         ParamDesc d = row("spec", "Speculative drafts", G::Speculation, L::Advanced,
                           "Draft a continuation, then verify it in one wider decode. mtp uses the model's own "
                           "prediction head (needs the nextn block); ngram looks the recent tokens up in the "
-                          "prompt and the answer. Needs greedy decoding.");
+                          "prompt and the answer; drafter uses a draft model trained for this one, from "
+                          "--drafter-file. A draft is kept only where it is the token that would have been "
+                          "chosen anyway, greedy or sampled.");
         d.form = true;
         d.type = ParamType::Choice;
         d.flag.clear();
-        d.value_hint = "mtp|ngram";
-        d.switches = {{"--mtp", "mtp"}, {"--ngram", "ngram"}};
+        d.value_hint = "mtp|ngram|drafter";
+        d.switches = {{"--mtp", "mtp"}, {"--ngram", "ngram"}, {"--drafter", "drafter"}};
         d.exclusive_switches = true;
         bind_choice<DraftSource>(d, [](RunConfig & c) -> DraftSource & { return c.spec.source; },
                                  {{DraftSource::none, {"none", "off"}},
                                   {DraftSource::mtp, {"mtp", "MTP head"}},
-                                  {DraftSource::ngram, {"ngram", "n-gram lookup"}}});
-        d.details = "Guesses a few tokens ahead and checks them in one pass; the answer does not change. Needs "
-                    "Temperature 0, and gains depend on the model.";
+                                  {DraftSource::ngram, {"ngram", "n-gram lookup"}},
+                                  {DraftSource::drafter, {"drafter", "Draft model"}}});
+        d.details = "Guesses a few tokens ahead and checks them in one pass; the answer does not change. Gains "
+                    "depend on the model, and shrink as the Temperature rises.";
         t.push_back(d);
     }
     {
@@ -1150,7 +1398,8 @@ std::vector<ParamDesc> build() {
         ParamDesc d = row("mtp-head", "MTP head file", G::Speculation, L::Advanced,
                           "MTP only: a GGUF holding the model's MTP head on its own (llama.cpp's converter "
                           "writes one with --mtp), for a model file that ships without it. Empty uses the "
-                          "head inside the model.");
+                          "head inside the model. With --auto and no --mtp, the plan weighs drafting with "
+                          "it and arms it only where it decodes faster.");
         d.type = ParamType::Text;
         d.value_hint = "PATH";
         bind_string(d, [](RunConfig & c) -> std::string & { return c.spec.mtp_head; });
@@ -1158,18 +1407,49 @@ std::vector<ParamDesc> build() {
     }
     {
         ParamDesc d = row("mtp-head-on-devices", "MTP head on devices", G::Speculation, L::Advanced,
-                          "MTP with a head file: load the head on the devices the model's layers are on, "
-                          "instead of the host. Set by the hardware planner where the device computes the "
-                          "experts faster and the head fits beside the expert cache, whose bytes it takes.");
+                          "MTP with a head file: load the head on the devices instead of the host. Set by the "
+                          "hardware planner as it places a draft model (drafter-on-devices).");
         d.type = ParamType::Bool;
         d.flag.clear();
-        d.switches = {{"--mtp-head-on-devices", "true"}};
+        d.switches = {{"--mtp-head-on-devices", "true"}, {"--no-mtp-head-on-devices", "false"}};
         bind_bool(d, [](RunConfig & c) -> bool & { return c.spec.mtp_head_on_devices; });
         t.push_back(d);
     }
     {
-        ParamDesc d = row("mtp-p-min", "MTP confidence floor", G::Speculation, L::Advanced,
-                          "MTP only: stop drafting when the head's best candidate falls below this "
+        ParamDesc d = row("drafter-file", "Draft model file", G::Speculation, L::Advanced,
+                          "Drafter only: a GGUF holding a draft model trained for this model (a DFlash or "
+                          "DSpark drafter, or any kind llama.cpp's speculative driver reads). The file's "
+                          "header says which kind it is.");
+        d.type = ParamType::Text;
+        d.value_hint = "PATH";
+        bind_string(d, [](RunConfig & c) -> std::string & { return c.spec.drafter_file; });
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("drafter-on-devices", "Draft model on devices", G::Speculation, L::Advanced,
+                          "Drafter only: load the draft model on the devices instead of the host. Set by the "
+                          "hardware planner on whatever side serves: on the device that computes dense weights "
+                          "fastest, in room beside the plan, or room the expert cache or the fitter's layers "
+                          "give where the draft's faster pass is worth more.");
+        d.type = ParamType::Bool;
+        d.flag.clear();
+        d.switches = {{"--drafter-on-devices", "true"}, {"--no-drafter-on-devices", "false"}};
+        bind_bool(d, [](RunConfig & c) -> bool & { return c.spec.drafter_on_devices; });
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("draft-device", "Draft device", G::Devices, L::Advanced,
+                          "MTP head file or drafter on the devices: the one device that computes it, by its "
+                          "backend name. Empty spreads it over the model's devices. Set by the hardware planner "
+                          "to the device that computes dense weights fastest where there are several.");
+        d.type = ParamType::Text;
+        d.value_hint = "DEVICE";
+        bind_string(d, [](RunConfig & c) -> std::string & { return c.spec.draft_device; });
+        t.push_back(d);
+    }
+    {
+        ParamDesc d = row("mtp-p-min", "Draft confidence floor", G::Speculation, L::Advanced,
+                          "MTP and drafter: stop drafting when the best candidate falls below this "
                           "probability (0 = always draft the full width).");
         d.type = ParamType::Float;
         d.value_hint = "F";
@@ -1539,6 +1819,8 @@ const char * param_group_name(ParamGroup g) {
         return "model";
     case ParamGroup::Generation:
         return "generation";
+    case ParamGroup::Devices:
+        return "devices";
     case ParamGroup::Sampling:
         return "sampling";
     case ParamGroup::Streaming:
@@ -1567,6 +1849,8 @@ const char * param_group_label(ParamGroup g) {
         return "Model";
     case ParamGroup::Generation:
         return "Generation";
+    case ParamGroup::Devices:
+        return "Where it runs";
     case ParamGroup::Sampling:
         return "Sampling";
     case ParamGroup::Streaming:
@@ -1595,6 +1879,8 @@ const char * param_group_help(ParamGroup g) {
         return "The model file to run. A front-end with a model list chooses it there.";
     case ParamGroup::Generation:
         return "The answer and what it is computed with: its length, thinking, the context and the threads.";
+    case ParamGroup::Devices:
+        return "Which parts of this machine read your message and write the answer.";
     case ParamGroup::Sampling:
         return "Greedy and deterministic by default; a temperature above zero turns sampling on.";
     case ParamGroup::Streaming:
@@ -1608,7 +1894,8 @@ const char * param_group_help(ParamGroup g) {
     case ParamGroup::Prefetch:
         return "Reading experts before a token asks for them.";
     case ParamGroup::Speculation:
-        return "Drafting tokens and verifying them in one decode; greedy verification keeps the output identical.";
+        return "Drafting tokens and verifying them in one decode; a draft is kept only where it is the token that "
+               "would have been chosen anyway.";
     case ParamGroup::Lossy:
         return "Faster at the cost of a different reply: each of these changes the output.";
     case ParamGroup::Diagnostics:
@@ -1773,10 +2060,173 @@ std::string name_params(const std::string & message, ParamNames how) {
     return out;
 }
 
+namespace {
+
+// What a row among this machine's devices offers (ParamDesc::device_choices).
+struct DeviceRow {
+    std::vector<ParamChoice> choices;
+    // Several may be ticked: the value is their names joined by ',', or `empty_value` with none.
+    bool multiple = false;
+    std::string empty_value, empty_label;
+};
+
+// The CPU by what it declares itself (ggml reads the processor's own brand string), or nothing
+// where it declares no more than a backend's name.
+std::string cpu_model(const std::vector<ParamDevice> & devices) {
+    for (const ParamDevice & d : devices) {
+        if (!d.is_cpu) continue;
+        std::string a = d.description, b = d.name;
+        for (char & ch : a)
+            ch = (char) std::tolower((unsigned char) ch);
+        for (char & ch : b)
+            ch = (char) std::tolower((unsigned char) ch);
+        if (a.find_first_not_of(" \t") == std::string::npos || a == b || a == "cpu") return "";
+        return d.description;
+    }
+    return "";
+}
+
+// The machine's cards, each once, in the order the backends registered them. Two backends that drive
+// one card (CUDA and Vulkan on one board) declare the same physical id: the card is one entry that
+// lists both backends, and its value starts on the one a plan keeps for it (`preferred`), else the
+// first registered - the one llama.cpp keeps when nothing says otherwise. A device that declares no
+// physical id (#421) is an entry of its own, which its backend's name tells apart. Entries a person
+// would read alike (one model of card, on the same backends) are numbered in that same order, "(1)",
+// "(2)"; each one-backend entry names its backend: "NVIDIA GeForce RTX 3060 (1), CUDA".
+struct Card {
+    std::vector<const ParamDevice *> drivers; // registration order
+    const ParamDevice * chosen = nullptr;
+};
+
+std::vector<Card> machine_cards(const std::vector<ParamDevice> & devices) {
+    std::vector<Card> cards;
+    for (const ParamDevice & dev : devices) {
+        if (dev.is_cpu || dev.name.empty()) continue;
+        Card * same = nullptr;
+        for (Card & c : cards)
+            if (!dev.physical_id.empty() && c.drivers.front()->physical_id == dev.physical_id) same = &c;
+        if (same)
+            same->drivers.push_back(&dev);
+        else
+            cards.push_back(Card{{&dev}, nullptr});
+    }
+    for (Card & c : cards) {
+        c.chosen = c.drivers.front();
+        for (const ParamDevice * d : c.drivers)
+            if (d->preferred) {
+                c.chosen = d;
+                break;
+            }
+    }
+    return cards;
+}
+
+std::vector<ParamChoice> card_choices(const std::vector<ParamDevice> & devices) {
+    const std::vector<Card> cards = machine_cards(devices);
+    auto named = [](const ParamDevice & dev) { return dev.description.empty() ? dev.name : dev.description; };
+    auto signature = [&](const Card & c) {
+        std::string s = named(*c.drivers.front());
+        for (const ParamDevice * d : c.drivers)
+            s += '\n' + d->backend;
+        return s;
+    };
+    std::vector<ParamChoice> out;
+    for (const Card & c : cards) {
+        size_t alike = 0, place = 0;
+        for (const Card & o : cards)
+            if (signature(o) == signature(c)) {
+                ++alike;
+                if (&o == &c) place = alike;
+            }
+        ParamChoice ch;
+        ch.value = c.chosen->name;
+        ch.verdict = c.chosen->verdict;
+        ch.verdict_why = c.chosen->verdict_why;
+        ch.label = named(*c.drivers.front());
+        if (alike > 1) ch.label += " (" + std::to_string(place) + ")";
+        if (c.drivers.size() > 1) {
+            for (const ParamDevice * d : c.drivers)
+                ch.backends.emplace_back(d->name, d->backend.empty() ? d->name : d->backend);
+        } else if (!c.drivers.front()->backend.empty()) {
+            ch.label += ", " + c.drivers.front()->backend;
+        }
+        out.push_back(std::move(ch));
+    }
+    return out;
+}
+
+// The CPU is always there, by its own name where it gives one; a card is offered by the backend's own
+// description, since that is what a person recognises, and stored by its name, since that is what a
+// run reads. The answer can be written on any set of cards: with two or more a form ticks them
+// (`multiple`), with one it picks "the processor and that card" from a list. The prompt's "no
+// device" is not "the processor": where cards hold layers they read the prompt (the session lets the
+// backends take a wide graph's matmuls), so it is named for what it is, the answer's devices.
+DeviceRow device_row(DeviceChoices kind, const std::vector<ParamDevice> & devices) {
+    const std::vector<ParamChoice> cards = card_choices(devices);
+    const std::string cpu = cpu_model(devices);
+    const std::string alone = cpu.empty() ? "Processor only" : "Processor only: " + cpu;
+    // The processor's own name once, where it is alone: beside a card it is just the processor (on a
+    // machine whose GPU shares the chip's name, "Apple M5 (processor) and Apple M5" says it twice).
+    const std::string beside = "Processor and ";
+    DeviceRow r;
+    if (kind == DeviceChoices::Answer && cards.size() > 1) {
+        r.multiple = true;
+        r.empty_value = "cpu";
+        r.empty_label = alone;
+        r.choices = cards;
+    } else if (kind == DeviceChoices::Answer) {
+        r.choices.push_back({"cpu", alone, {}});
+        for (ParamChoice c : cards) {
+            c.label = beside + c.label;
+            r.choices.push_back(std::move(c));
+        }
+    } else if (kind == DeviceChoices::Prompt) {
+        r.choices.push_back({"cpu", "Same as writing the answer", {}});
+        for (const ParamChoice & c : cards)
+            r.choices.push_back(c);
+    }
+    return r;
+}
+
+} // namespace
+
 std::string params_json(const RunConfig & defaults) {
+    return params_json(defaults, {});
+}
+
+std::vector<ParamChoice> device_labels(const std::vector<ParamDevice> & devices) {
+    std::vector<ParamChoice> out;
+    const std::string cpu = cpu_model(devices);
+    for (const ParamDevice & d : devices)
+        if (d.is_cpu) out.push_back({d.name, cpu.empty() ? "Processor" : cpu + " (processor)", {}});
+    for (const ParamChoice & c : card_choices(devices)) {
+        if (c.backends.empty()) {
+            out.push_back({c.value, c.label, {}});
+            continue;
+        }
+        // A card two backends drive: whichever of them runs, named with it.
+        for (const auto & b : c.backends)
+            out.push_back({b.first, c.label + ", " + b.second, {}});
+    }
+    return out;
+}
+
+std::string params_json(const RunConfig & defaults, const std::vector<ParamDevice> & devices) {
     std::string o = "[";
     bool first = true;
-    for (const ParamDesc & d : params()) {
+    for (const ParamDesc & row : params()) {
+        // A row whose choices are the machine's devices is reported as a choice among them, once the
+        // caller knows them; without them it reads as the table has it.
+        const bool on_devices = row.device_choices != DeviceChoices::None && !devices.empty();
+        ParamDesc shown;
+        DeviceRow dr;
+        if (on_devices) {
+            dr = device_row(row.device_choices, devices);
+            shown = row;
+            shown.type = ParamType::Choice;
+            shown.choices = dr.choices;
+        }
+        const ParamDesc & d = on_devices ? shown : row;
         if (!first) o += ',';
         first = false;
         o += "{\"key\":";
@@ -1831,6 +2281,25 @@ std::string params_json(const RunConfig & defaults) {
                 json_str(o, d.choices[i].value);
                 o += ",\"label\":";
                 json_str(o, d.choices[i].label);
+                if (!d.choices[i].verdict.empty()) {
+                    o += ",\"verdict\":{\"badge\":";
+                    json_str(o, d.choices[i].verdict);
+                    o += ",\"why\":";
+                    json_str(o, d.choices[i].verdict_why);
+                    o += '}';
+                }
+                if (d.choices[i].backends.size() > 1) {
+                    o += ",\"backends\":[";
+                    for (size_t k = 0; k < d.choices[i].backends.size(); ++k) {
+                        if (k) o += ',';
+                        o += "{\"value\":";
+                        json_str(o, d.choices[i].backends[k].first);
+                        o += ",\"label\":";
+                        json_str(o, d.choices[i].backends[k].second);
+                        o += '}';
+                    }
+                    o += ']';
+                }
                 o += '}';
             }
             o += ']';
@@ -1868,6 +2337,13 @@ std::string params_json(const RunConfig & defaults) {
         }
         if (d.lossy) o += ",\"lossy\":true";
         if (d.accepts_auto) o += ",\"accepts_auto\":true";
+        if (on_devices) o += ",\"automatic\":true,\"automatic_label\":\"Automatic\"";
+        if (dr.multiple) {
+            o += ",\"multiple\":true,\"empty_value\":";
+            json_str(o, dr.empty_value);
+            o += ",\"empty_label\":";
+            json_str(o, dr.empty_label);
+        }
         o += ",\"default\":";
         json_value(o, d, d.get(defaults));
         o += '}';

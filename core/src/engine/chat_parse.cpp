@@ -2,6 +2,7 @@
 #include "bmoe/log.h"
 
 #include "common.h"
+#include "reasoning-budget.h"
 #include <nlohmann/json.hpp>
 
 #include <cctype>
@@ -12,11 +13,14 @@
 
 namespace bmoe::detail {
 
-common_chat_parser_params build_parse_params(const common_chat_params & cp) {
+common_chat_parser_params build_parse_params(const common_chat_params & cp, const llama_vocab * vocab) {
     common_chat_parser_params pp(cp);
     // The converting constructor drops the grammar; copy it so the parser can actually match.
     // Whether reasoning is split out was already decided by the template inputs (reasoning_format).
     pp.parser = cp.parser;
+    // As common_chat_session does: the prompt the parse starts from, with the ids its markers match.
+    if (vocab && !cp.generation_prompt.empty())
+        pp.generation_prompt = common_chat_input_tokenize(vocab, cp.generation_prompt);
     return pp;
 }
 
@@ -173,6 +177,68 @@ void ToolGrammar::accept(llama_token tok) {
     } catch (const std::exception & e) {
         off(e.what());
     }
+}
+
+ReasoningBudget::~ReasoningBudget() {
+    if (smpl_) llama_sampler_free(smpl_);
+}
+
+void ReasoningBudget::init(const common_chat_params & cp, const llama_vocab * vocab, int budget) {
+    if (smpl_) llama_sampler_free(smpl_);
+    smpl_ = nullptr;
+    if (budget < 0 || !vocab || cp.thinking_start_tag.empty() || cp.thinking_end_tags.empty()) return;
+    // As llama-server tokenizes them (server-schema.cpp): special text read as the token it names.
+    const llama_tokens start = common_tokenize(vocab, cp.thinking_start_tag, false, true);
+    std::vector<llama_tokens> ends;
+    for (const std::string & tag : cp.thinking_end_tags)
+        if (!tag.empty()) ends.push_back(common_tokenize(vocab, tag, false, true));
+    if (start.empty() || ends.empty() || ends.front().empty()) return;
+    // Where the turn starts: inside the span when the generation prompt opens it last and does not
+    // close it, so the count starts at the model's first token. Read off the text rather than by
+    // feeding the prompt's tokens to the sampler, as common_sampler_init does: there the whitespace a
+    // template writes after the open is taken as the first token of a forced close, and a budget of 0
+    // then forces nothing.
+    const std::string & gp = cp.generation_prompt;
+    const size_t open = gp.rfind(cp.thinking_start_tag);
+    bool inside = open != std::string::npos;
+    for (const std::string & tag : cp.thinking_end_tags)
+        if (inside && !tag.empty() && gp.find(tag, open + cp.thinking_start_tag.size()) != std::string::npos)
+            inside = false;
+    // The close forced is the first the template declares, with no message before it: a word the
+    // engine wrote into the model's reasoning would be the engine's, not the model's.
+    smpl_ = common_reasoning_budget_init(vocab, {start}, ends, ends.front(), budget,
+                                         inside ? REASONING_BUDGET_COUNTING : REASONING_BUDGET_IDLE);
+    n_vocab_ = llama_vocab_n_tokens(vocab);
+}
+
+bool ReasoningBudget::allows(llama_token tok) const {
+    if (!smpl_) return true;
+    llama_token_data one = {tok, 1.0f, 0.0f};
+    llama_token_data_array cur = {&one, 1, -1, false};
+    llama_sampler_apply(smpl_, &cur);
+    return std::isfinite(one.logit);
+}
+
+llama_token ReasoningBudget::forced() const {
+    if (!smpl_ || common_reasoning_budget_get_state(smpl_) != REASONING_BUDGET_FORCING) return LLAMA_TOKEN_NULL;
+    // The sampler names the token it forces only by masking every other one, so it is asked over the
+    // whole vocabulary: a few tokens per turn at most, the length of the close.
+    std::vector<llama_token_data> cand((size_t) n_vocab_);
+    for (llama_token v = 0; v < n_vocab_; ++v)
+        cand[(size_t) v] = {v, 0.0f, 0.0f};
+    llama_token_data_array cur = {cand.data(), cand.size(), -1, false};
+    llama_sampler_apply(smpl_, &cur);
+    llama_token only = LLAMA_TOKEN_NULL;
+    for (const llama_token_data & c : cand)
+        if (std::isfinite(c.logit)) {
+            if (only != LLAMA_TOKEN_NULL) return LLAMA_TOKEN_NULL; // nothing masked: nothing forced
+            only = c.id;
+        }
+    return only;
+}
+
+void ReasoningBudget::accept(llama_token tok) {
+    if (smpl_) llama_sampler_accept(smpl_, tok);
 }
 
 void ToolGrammar::off(const char * why) {

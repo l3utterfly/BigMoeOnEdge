@@ -17,12 +17,15 @@ add_library(bmoe_core STATIC
     src/plan/planner.cpp
     src/plan/backend_choice.cpp
     src/plan/routing.cpp
+    src/plan/serving_side.cpp
     src/engine/logits.cpp
     src/engine/logit_agreement.cpp
     src/engine/cache_brake.cpp
+    src/engine/context_fallback.cpp
     src/engine/knob_trial.cpp
     src/plan/measured_knobs.cpp
     src/plan/model_records.cpp
+    src/io/memory_settle.cpp
     src/engine/decide/prompt_split.cpp
     src/engine/decide/choice_scorer.cpp
     src/engine/decide/prefix_cache.cpp
@@ -48,6 +51,7 @@ if(BMOE_HAVE_LLAMA)
         src/moe/dense_weights.cpp
         src/moe/row_stream.cpp
         src/moe/gguf_offsets.cpp
+        src/moe/cache_fill.cpp
         src/plan/hardware_probe.cpp
         src/plan/headroom_probe.cpp
         src/plan/bandwidth_probe.cpp
@@ -67,6 +71,7 @@ if(BMOE_HAVE_LLAMA)
         src/moe/device_arena.cpp
         src/engine/session.cpp
         src/engine/context_checkpoints.cpp
+        src/engine/draft_driver.cpp
         src/engine/prompt_stream.cpp
         src/engine/media_input.cpp
         src/engine/image_probe.cpp
@@ -112,6 +117,22 @@ if(BMOE_HAVE_LLAMA)
             endif()
         else()
             message(STATUS "bmoe: OpenCL headers not found; the OpenCL memory-topology answer is left out")
+        endif()
+    endif()
+
+    # Vulkan's device-local heaps (memory_topology.h): read through the loader the backend loaded, with
+    # the headers the backend itself was built against; nothing is linked for it.
+    if(GGML_VULKAN)
+        find_path(BMOE_VULKAN_INCLUDE vulkan/vulkan.h HINTS ${Vulkan_INCLUDE_DIR} ${Vulkan_INCLUDE_DIRS})
+        if(BMOE_VULKAN_INCLUDE)
+            target_sources(bmoe_core PRIVATE src/plan/vulkan_memory_probe.cpp)
+            target_include_directories(bmoe_core PRIVATE ${BMOE_VULKAN_INCLUDE})
+            target_compile_definitions(bmoe_core PRIVATE BMOE_HAVE_VULKAN_MEMORY_PROBE=1)
+            if(NOT WIN32)
+                target_link_libraries(bmoe_core PRIVATE ${CMAKE_DL_LIBS})
+            endif()
+        else()
+            message(STATUS "bmoe: Vulkan headers not found; the Vulkan device-local memory answer is left out")
         endif()
     endif()
 

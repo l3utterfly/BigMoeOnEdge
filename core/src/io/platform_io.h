@@ -15,7 +15,6 @@
 // decommits explicitly. Both honour a page-granularity that the caller rounds to.
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -261,17 +260,6 @@ void drop_file_cache(const char * path);
 // them: unmapped, they are still the cache's and still count against a container's limit.
 void drop_file_cache_range(const char * path, uint64_t offset, uint64_t size);
 
-// Read the byte ranges {offset, size} of a file through the system's cache and discard the bytes:
-// what brings those pages into the cache as a mapping's reads would, on every platform alike, with
-// 64-bit offsets everywhere. In pieces of read_through_piece; `stop` (nullable) ends it between two.
-// False when the file cannot be opened or a read fails.
-bool read_through_cache(const char * path,
-                        const std::vector<std::pair<uint64_t, uint64_t>> & ranges,
-                        const std::atomic<bool> * stop = nullptr);
-// Large enough that the reads run sequentially at the drive's rate, small beside any memory a model
-// is run in.
-inline constexpr size_t read_through_piece = size_t(8) << 20;
-
 // Drop the resident pages of an ANONYMOUS range someone else allocated and still owns, keeping the
 // range valid: the next touch maps a zero page instead of faulting. For memory whose contents moved
 // elsewhere but whose allocation cannot be freed from here (a llama.cpp buffer a tensor no longer
@@ -321,6 +309,14 @@ bool file_mapped_regions(const char * basename, std::vector<MappedRegion> & out)
 // size the expert cache to the device (--cache-mb auto); the budget is fixed for the run thereafter.
 uint64_t mem_available_bytes();
 
+// How much more memory this process may still COMMIT, in bytes, where the system refuses an
+// allocation it could not back (a commit limit: RAM plus the page files), 0 where it does not.
+// Where it does, an allocation fails when it is made, however much physical memory is free: on a
+// 32 GB laptop with 16.8 GB available an ordinary 1.15 GB allocation failed (#759). Device memory
+// may count against it too (a driver that keeps a backing store for every device allocation), which
+// is a fact measured where it is used, not assumed here.
+uint64_t mem_commit_left_bytes();
+
 // What a memory control group still lets this process take, in bytes: the tightest of its group
 // and every ancestor it can see, each as the limit less what the group holds, plus the group's own
 // file pages (active and inactive, as MemAvailable counts them), which the kernel drops before it
@@ -343,6 +339,19 @@ uint32_t cgroup_cpu_limit(const char * fs_root = "/sys/fs/cgroup", const char * 
 // it bounds both, and it is what a rationale needs to say how much of the machine a plan is asking
 // for. A phone with 12 GB total and 6 GB available is describing two different things.
 uint64_t mem_total_bytes();
+
+// Physical memory installed, as the firmware reports it, 0 where it cannot be read. It can be more
+// than `mem_total_bytes()`: memory the firmware reserved before the system booted (a frame buffer set
+// aside for an integrated GPU among it) is installed and never counted. On Windows the firmware's
+// own tables (GetPhysicallyInstalledSystemMemory); on Linux its memory map (firmware_map_bytes, an
+// upper bound: a reserved range can be one a device decodes rather than memory); elsewhere 0, which
+// leaves whatever rests on the gap unestablished.
+uint64_t mem_installed_bytes();
+
+// The bytes of the ranges a firmware memory map in the kernel's layout (one directory per range, each
+// with `start`, `end` and `type`) lists as memory: "System RAM" and "Reserved". 0 where the directory
+// is absent or a range cannot be read.
+uint64_t firmware_map_bytes(const char * root);
 
 // Process-wide compute-decomposition counters, cumulative since process start; the caller deltas
 // them across a single decode to split the per-token "compute" residual into its real causes.

@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -53,6 +52,8 @@ import io.bigmoeonedge.app.chat.Chat
 import io.bigmoeonedge.app.chat.ConversationSummary
 import io.bigmoeonedge.app.chat.ImageAttachments
 import io.bigmoeonedge.app.chat.ItemReducer
+import io.bigmoeonedge.app.chat.ConversationStatus
+import io.bigmoeonedge.app.chat.Prefill
 import io.bigmoeonedge.app.chat.Words
 import io.bigmoeonedge.app.engine.ApiException
 import io.bigmoeonedge.app.engine.Decide
@@ -81,13 +82,14 @@ data class ChatNav(
 )
 
 /**
- * The chat: the conversations (the server's, docs/chat.md; plain chat on a phone) in a drawer;
+ * The chat: the conversations (the server's, docs/agent.md; plain chat on a phone) in a drawer;
  * the open one in the middle as its messages; the composer at the bottom where a thumb reaches it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(modifier: Modifier = Modifier, nav: ChatNav) {
     val chat by Chat.state.collectAsStateWithLifecycle()
+    val engine by Engine.state.collectAsStateWithLifecycle()
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var confirmDelete by remember { mutableStateOf<ConversationSummary?>(null) }
@@ -169,9 +171,10 @@ fun ChatScreen(modifier: Modifier = Modifier, nav: ChatNav) {
     ) {
         Column(modifier.fillMaxSize()) {
             TopAppBar(
-                title = {
-                    Text(chat.open?.title?.ifEmpty { null } ?: "New chat", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                },
+                // The open conversation's title (the drawer is closed on a phone), and while it is
+                // answered the model writing it, in small words under it (#803). No status words: the
+                // status line over the bottom bar says what the engine does (one rule with the web UI).
+                title = { ChatTitle(chat.open?.title, if (chat.running || chat.sending) engine.info?.model?.label else null) },
                 navigationIcon = {
                     IconButton(onClick = { scope.launch { drawer.open() } }) { Icon(Icons.Filled.Menu, contentDescription = "Conversations") }
                 },
@@ -183,7 +186,6 @@ fun ChatScreen(modifier: Modifier = Modifier, nav: ChatNav) {
                 },
                 colors = shellTopBarColors(),
             )
-            if (chat.items.isNotEmpty() || chat.running || chat.sending) ConversationStatusLine()
             Transcript(Modifier.weight(1f), nav)
             Composer()
         }
@@ -347,12 +349,7 @@ private fun Transcript(modifier: Modifier, nav: ChatNav) {
                 )
             }
             if (working || chat.sending) {
-                item(key = "working") {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = tokens.accent)
-                        Text(if (chat.sending) "Sending…" else "Working…", style = MaterialTheme.typography.bodySmall, color = tokens.muted)
-                    }
-                }
+                item(key = "working") { WaitingRow(chat.sending, chat.prefill) }
             }
             decision?.let { d -> item(key = "decision") { DecisionCard(d, nav.openModels) } }
             chat.error?.let { err ->
@@ -375,7 +372,7 @@ private fun Transcript(modifier: Modifier, nav: ChatNav) {
 }
 
 /**
- * The empty conversation: the logo on a white sheet over the seal's yellow rule, the status in words
+ * The empty conversation: the mark on the ground over the seal's gold hairline, the status in words
  * under it (when all is ready, the promise that nothing leaves the phone), and the question.
  */
 @Composable
@@ -396,17 +393,12 @@ private fun EmptyChat(unsupported: Boolean) {
             )
             return@Column
         }
-        val status = rememberConversationStatus(greet = true)
-        Surface(color = tokens.surface, shape = SheetCorner, shadowElevation = SheetElevation) {
-            // As wide as the logo: the rule fills the sheet, and the sheet does not fill the screen.
-            Column(Modifier.width(IntrinsicSize.Min), horizontalAlignment = Alignment.CenterHorizontally) {
-                StatusLogo(status.mood, 64.dp, Modifier.padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 11.dp))
-                Box(Modifier.fillMaxWidth().height(3.dp).background(tokens.seal))
-            }
-        }
+        val status = rememberConversationStatus()
+        // Moe beside the words that say the engine's state.
+        StatusLogo(status.mood, 40.dp)
         Spacer(Modifier.height(16.dp))
         Text(
-            status.text, style = MaterialTheme.typography.bodyLarge, fontWeight = LabelWeight, color = statusColour(status.mood),
+            status.text, style = MaterialTheme.typography.bodyLarge, color = statusColour(status.mood),
             textAlign = TextAlign.Center, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
         Spacer(Modifier.height(20.dp))
@@ -419,8 +411,8 @@ private fun EmptyChat(unsupported: Boolean) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Words.TRIES.forEach { q ->
                     Surface(
-                        color = tokens.surface, shape = Corner, border = BorderStroke(1.dp, tokens.line), shadowElevation = 1.dp,
-                        modifier = Modifier.fillMaxWidth().clip(Corner).clickable { Chat.send(q) },
+                        color = tokens.surface, shape = SheetCorner, border = BorderStroke(1.dp, tokens.line),
+                        modifier = Modifier.fillMaxWidth().clip(SheetCorner).clickable { Chat.send(q) },
                     ) {
                         Text(q, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp))
                     }
@@ -572,9 +564,9 @@ private fun Composer() {
         }
     }
 
-    // A white sheet with a field's edge, lifted off the desk: where the next message is written.
+    // A sheet with a field's edge: where the next message is written.
     Surface(
-        color = tokens.surface, shape = Corner, shadowElevation = SheetElevation, border = BorderStroke(1.dp, tokens.edge),
+        color = tokens.surface, shape = SheetCorner, border = BorderStroke(1.dp, tokens.lineStrong),
         modifier = Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp).padding(top = 4.dp, bottom = 10.dp),
     ) {
         Column(Modifier.fillMaxWidth()) {
@@ -677,7 +669,7 @@ private fun Composer() {
                 } else {
                     val options = if (choose) Decide.parseOptions(optionsText) else emptyList()
                     FilledIconButton(
-                        shape = CircleShape,
+                        shape = Corner,
                         colors = primaryIconButtonColors(),
                         onClick = {
                             // Drop focus so the keyboard retracts: the answer streams into the space it covered.
@@ -725,4 +717,56 @@ private fun readUpTo(input: InputStream, limit: Long): ByteArray {
         left -= n
     }
     return out.toByteArray()
+}
+
+/**
+ * Where the answer will be, before its first word: the logo breathing, a few words on the stage,
+ * and while the prompt is read a thin bar that fills with the engine's own count ([Prefill]). No
+ * figure: what a person needs on a long read is to see it move (the web UI's `Waiting`).
+ */
+@Composable
+private fun WaitingRow(sending: Boolean, prefill: Prefill?) {
+    val engine by Engine.state.collectAsStateWithLifecycle()
+    val loading = engine.info?.state.let { it == "loading" || it == "planning" }
+    val reading = prefill?.reading == true
+    var long by remember { mutableStateOf(false) }
+    LaunchedEffect(reading) {
+        long = false
+        if (reading) {
+            kotlinx.coroutines.delay(Prefill.LONG_READ_MS)
+            long = true
+        }
+    }
+    val share by androidx.compose.animation.core.animateFloatAsState(prefill?.share ?: 0f, label = "read")
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        WaitingLogo(28.dp)
+        Column(Modifier.widthIn(max = 240.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // One order on every UI: a model still loading, the message on its way, the prompt
+            // read, then the wait for the first word.
+            val words = when {
+                loading -> Words.LOADING
+                sending -> Words.SENDING
+                reading -> if (long) Words.READING_LONG else Words.READING
+                else -> Words.THINKING
+            }
+            Text(words, style = MaterialTheme.typography.bodySmall, color = tokens.muted, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            if (prefill?.worthABar == true) {
+                LinearProgressIndicator(
+                    progress = { share }, modifier = Modifier.fillMaxWidth().height(3.dp),
+                    color = tokens.seal, trackColor = tokens.line, drawStopIndicator = {},
+                )
+            }
+        }
+    }
+}
+
+/** The bar's title: the conversation's (or "New chat"), and under it the model answering, if one is. */
+@Composable
+private fun ChatTitle(title: String?, model: String?) {
+    Column {
+        Text(title?.ifEmpty { null } ?: "New chat", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+        if (model != null) {
+            Text(model, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = tokens.onShellMuted)
+        }
+    }
 }

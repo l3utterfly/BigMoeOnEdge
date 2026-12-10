@@ -177,6 +177,9 @@ bool parse_tools(const json & body, ChatRequest & turn, std::string & err) {
 }
 
 bool parse_tool_choice(const json & body, ChatRequest & turn, std::string & err) {
+    // As on the chat endpoint: left out, the template's.
+    if (body.contains("parallel_tool_calls") && body["parallel_tool_calls"].is_boolean())
+        turn.parallel_tool_calls = body["parallel_tool_calls"].get<bool>();
     if (!body.contains("tool_choice") || body["tool_choice"].is_null()) return true;
     const json & c = body["tool_choice"];
     const std::string s = c.is_string() ? c.get<std::string>() : "";
@@ -316,13 +319,17 @@ bool parse_responses_request(const json & body, const RunConfig & cfg, Responses
     bool given = false;
     turn.n_predict = cfg.n_predict;
     if (!read_token_budget(body, "max_output_tokens", cfg, given, turn.n_predict, err)) return false;
-    // reasoning.effort: "none" is off, any other level asks for reasoning; absent, the configured one.
-    turn.think = cfg.think;
+    // reasoning.effort goes to the chat template as given: "none" and "off" are off, any other level
+    // asks for reasoning (think_with_effort); absent, the configured effort and switch.
+    turn.reasoning_effort = cfg.reasoning_effort;
     const json reasoning = body.value("reasoning", json());
-    if (reasoning.is_object() && string_at(reasoning, "effort")) turn.think = *string_at(reasoning, "effort") != "none";
+    if (reasoning.is_object() && string_at(reasoning, "effort"))
+        turn.reasoning_effort = *string_at(reasoning, "effort");
+    turn.think = think_with_effort(cfg.think, turn.reasoning_effort);
+    turn.reasoning_budget = cfg.reasoning_budget;
     if (!parse_request_sampling(body, SamplingDialect::Responses, turn, err)) return false;
-    // store, include, parallel_tool_calls and prompt_cache_key are read by nothing: nothing is
-    // stored, and there is no encrypted reasoning to include.
+    // store, include and prompt_cache_key are read by nothing: nothing is stored, and there is no
+    // encrypted reasoning to include.
     out.stream = body.contains("stream") && body["stream"] == json(true);
     return true;
 }

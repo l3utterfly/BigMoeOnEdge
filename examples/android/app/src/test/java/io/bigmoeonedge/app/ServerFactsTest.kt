@@ -25,6 +25,14 @@ import java.nio.file.Files
  */
 class ServerFactsTest {
     @Test
+    fun theModelOverAnAnswerIsItsFileNameWithoutExtensionOrShard() {
+        fun label(name: String) = ModelInfo.of(JSONObject().put("name", name))!!.label
+        assertEquals("Qwen3-30B-A3B-Q4_K_M", label("Qwen3-30B-A3B-Q4_K_M.gguf"))
+        assertEquals("DeepSeek-V4.1-Q2_K", label("DeepSeek-V4.1-Q2_K-00001-of-00004.gguf"))
+        assertEquals(".gguf", label(".gguf"))
+    }
+
+    @Test
     fun theFlashBarIsTheTermTheServerChoseAndComputeDividesByItsThreads() {
         val t = Telemetry().applyToken(
             JSONObject("""{"step":3,"steps":10,"wall_ms":100,"io_ms":400,"stall_ms":20,"flash_wait_ms":20,"mgmt_ms":5,"cpu_ms":240}"""),
@@ -43,6 +51,14 @@ class ServerFactsTest {
         assertTrue(avg.isAverage)
         assertEquals(50.0, avg.flashWaitMs, 1e-9)
         assertEquals(100.0, avg.computeMs, 1e-9)
+    }
+
+    @Test
+    fun theCachesAccountPerToken() {
+        val t = Telemetry().applyDone(JSONObject("""{"tokens":40,"tok_s":2.3,"cache_rereads":488,"flash_wait_s_tok":0.234}"""))
+        assertEquals(12.2, t.cacheRereadsPerTok, 1e-9)
+        assertEquals(234.0, t.avgFlashWaitMs, 1e-9)
+        assertEquals(-1.0, Telemetry().applyDone(JSONObject("""{"tokens":40}""")).cacheRereadsPerTok, 1e-9)
     }
 
     @Test
@@ -100,10 +116,10 @@ class ServerFactsTest {
         // A key the table does not know is still shown, under its own name.
         assertEquals(Triple("newer_knob", "newer_knob", "7"), rows.last())
         // The identity names what changes the reply and is off its default, and nothing else.
-        assertEquals("q.gguf · streamed · Drop cold experts 0.25", Csv(emptyList(), emptyList(), emptyList(), info).label(g))
+        assertEquals("q.gguf, streamed, Drop cold experts 0.25", Csv(emptyList(), emptyList(), emptyList(), info).label(g))
         // A file recorded before the app wrote its own preamble names the same fact moe_stream.
         val older = linkedMapOf("model" to "q.gguf", "moe_stream" to "0")
-        assertEquals("q.gguf · mmap baseline", Csv(emptyList(), emptyList(), emptyList(), older).label(g))
+        assertEquals("q.gguf, mmap baseline", Csv(emptyList(), emptyList(), emptyList(), older).label(g))
     }
 
     @Test
@@ -119,7 +135,7 @@ class ServerFactsTest {
                 "# bmoe_metrics v=app engine=1 model=Qwen3.gguf\nstep,wall_ms,turn\n1,10,1\n" +
                     "# summary turn=1 tokens=1 tok/s=1.45\n# summary turn=2 tok/s=0.75 tokens=1\n",
             )
-            assertEquals("Q · 1.45→0.75 t/s", runTitle(csv))
+            assertEquals("Q, 1.45→0.75 t/s", runTitle(csv))
         } finally {
             csv.delete()
         }

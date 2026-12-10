@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -48,6 +49,10 @@ inline constexpr int k_max_rounds_per_message = 30;
 // The same tool call failing the same way this many times in a row stops the run: a model that
 // repeats a refused call is not going to get a different answer.
 inline constexpr int k_max_same_failed_calls = 3;
+// The same call, name and arguments alike, asked this many times in one message stops the run too,
+// whatever it answered: a model going round a loop (a search that works, then a read that fails,
+// again) never repeats a failure twice in a row, and would otherwise spend every round on it.
+inline constexpr int k_max_repeated_calls = 5;
 // The most of a workspace's AGENTS.md the system prompt carries.
 inline constexpr size_t k_agents_md_max_bytes = 8 * 1024;
 // The most a person's own system prompt (a conversation's `system`) may hold: as AGENTS.md, a page of
@@ -62,10 +67,15 @@ inline constexpr int k_scheduler_poll_s = 20;
 inline constexpr int k_provider_timeout_s = 600;
 inline constexpr size_t k_title_max_chars = 60;
 
+// How far a round's prompt is through the prefill, as the engine reports it (once before its first
+// pass and after each); null where nobody listens.
+using PrefillFn = std::function<void(const PrefillProgress &)>;
+
 // The model a round asks: the engine's turn, or a test's stand-in.
 using ChatFn = std::function<ChatOutcome(const ChatRequest & req,
                                          const std::function<bool(const TokenMetrics &)> & on_token,
-                                         const std::atomic<bool> & stop)>;
+                                         const std::atomic<bool> & stop,
+                                         const PrefillFn & on_prefill)>;
 
 struct AgentDeps {
     EventBus * bus = nullptr;
@@ -132,11 +142,13 @@ public:
     // A message: add it and start the run. `remote`: the request came from beyond loopback; the
     // run then offers no file, command or MCP tool. `item_out` is the user item.
     // `images`: data URLs (image_part.h), kept on the item and handed to the model with the text,
-    // at most k_max_images_per_message; an empty array for none.
+    // at most k_max_images_per_message; an empty array for none. `think`: whether the model reasons
+    // this turn; absent, the Thinking setting decides, as for every other route a client may leave
+    // it out of (a request-scoped parameter applies to the next message).
     Refusal send(const std::string & conversation,
                  const std::string & text,
                  const json & images,
-                 bool think,
+                 std::optional<bool> think,
                  bool remote,
                  json & item_out);
     // Drop `item` (a user item) and everything after it, then send `text`.
@@ -144,7 +156,7 @@ public:
                  const std::string & item,
                  const std::string & text,
                  const json & images,
-                 bool think,
+                 std::optional<bool> think,
                  bool remote,
                  json & item_out);
     Refusal approve(const std::string & conversation, const std::string & item, bool approved);
@@ -190,7 +202,7 @@ private:
     Refusal start(const std::string & conversation,
                   const std::string & text,
                   const json & images,
-                  bool think,
+                  std::optional<bool> think,
                   bool remote,
                   bool auto_deny,
                   const std::string & task_id,
@@ -203,12 +215,15 @@ private:
     ChatOutcome ask_model(Run & run,
                           const json & conv,
                           const ChatRequest & req,
-                          const std::function<bool(const TokenMetrics &)> & on_token);
+                          const std::function<bool(const TokenMetrics &)> & on_token,
+                          const PrefillFn & on_prefill);
     ChatOutcome ask_provider(Run & run,
                              const std::string & route,
                              const ChatRequest & req,
                              const std::function<bool(const TokenMetrics &)> & on_token);
     ChatRequest build_request(const json & conv, const std::string & system, bool remote, bool think) const;
+    // The server's settings as they stand now (AgentDeps::config), or the engine defaults without it.
+    RunConfig settings() const;
     // The tools a round offers; `mcp` gets the MCP tools among them, by the name the model calls.
     std::vector<ChatTool>
     tools_for(const json & conv, bool remote, std::map<std::string, McpTool> * mcp = nullptr) const;
@@ -231,7 +246,7 @@ private:
     void notice(const std::string & conv, const std::string & level, const std::string & text);
     std::string live_state(const std::string & id, const std::string & stored) const;
     std::string workspace_path(const json & conv) const;
-    void finish_task(const std::string & task_id, const std::string & conv_id, const std::string & outcome);
+    void finish_task(const std::string & task_id, const std::string & conv_id, const std::string & outcome, int denied);
     void scheduler_loop();
 
     AgentDeps d_;

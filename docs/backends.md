@@ -10,7 +10,7 @@ The same facts cut by operating system, next to the rest of what each platform h
 
 ## What the pinned llama.cpp carries
 
-Read from `ggml/src/` and `ggml/CMakeLists.txt` of the pinned submodule (`09e3dc4`, read again at that bump: same backends, same columns). A bump can
+Read from `ggml/src/` and `ggml/CMakeLists.txt` of the pinned submodule (`d66b31e`, read again at that bump: same backends, same columns). A bump can
 add or remove rows; redo the reading rather than trusting this table.
 
 The last three columns come from reading the sources, not from running them: the type each backend
@@ -119,8 +119,10 @@ memory, and a device's backend copies ordinary memory through a staging buffer o
 backend may offer a host buffer type of its own (`ggml_backend_dev_host_buffer_type`: page-locked
 memory on CUDA, Vulkan and SYCL; none on Metal, OpenCL or RPC), and a copy from it can go straight to
 the device. The isolated device probe times the same upload from both (`upload_gibs`,
-`upload_host_buffer_gibs`), and where the second wins by the planner's margin and the host holds the
-model, the plan names the device in `--expert-host-buffer`: at load the experts are copied into that
+`upload_host_buffer_gibs`, the median of three rounds taken in turns). Where the mapping does not win
+by the planner's margin and the host holds the model, the plan names the device in
+`--expert-host-buffer`. That probe only picks the first side: the loads time both, and the faster one
+serves from then on ([measured-planning.md](measured-planning.md)). At load the experts are copied into that
 buffer type, byte for byte in the file's layout, and the expert tensors pointed at the copy as the
 streamer points them at its slots. The copy takes the place of the experts' pages in the file's
 mapping, which are handed back once the tensors point at the copy, so the plan charges the experts
@@ -304,3 +306,57 @@ the release archives carry the modules, and the machine answers.
 
 `scripts/rented-box.sh` is there for that: one session on a machine nobody here owns, which
 builds, plans, measures, and writes down what the plan predicted next to what the engine did.
+
+## Which NVIDIA drivers the CUDA pack runs on
+
+The pack is built with CUDA 12.9 and carries its runtime and cuBLAS, so the machine needs only the
+NVIDIA driver: **R525 or later**, CUDA 12's floor under its minor-version compatibility (not yet run
+on an older driver: the reporter of #694 ran a CUDA 12.4 build on R550), on every card of ggml's
+default architecture list, Maxwell (GTX 900) to Blackwell and GB10. That holds because the module
+carries machine code for each architecture of the list. ggml's own list ships Maxwell, Pascal,
+Volta, Turing, A100 and H100 as PTX only, which the driver compiles when the module loads, and a
+driver can compile only PTX from a toolkit no newer than itself: R575 for 12.9. Built that way, a
+Turing card on Debian 13's R550 ended its probe in "PTX compiled with an unsupported toolchain" and
+ran on Vulkan, a third slower (#694). So each PTX-only architecture also ships as machine code
+(`scripts/check-gpu-targets.py --cuda-archs`, which reads the list from the pinned ggml), and the
+PTX stays for a card newer than the list. One architecture is added to ggml's list: the P100's
+(sm_60), which no entry of it runs as machine code (machine code runs only on its own major
+architecture at the same or a later minor, and ggml ships Pascal as sm_61), so a P100 ran Maxwell's
+PTX, needed R575 and missed sm_60's FP16 instructions. A source build for sm_60 ran Qwen3.6-35B-A3B
+Q4_K_M at 42-47 tok/s on a rented P100, where the 0.43.1 pack's probe aborted.
+
+## When a backend module never finishes loading
+
+A start that binds its port and then never answers, its log silent past the start's own warnings,
+can indicate a compute backend module whose load did not return: the port is bound before the
+modules load (`server/http_server.cpp`), the hang sits in the module's own initialization — a
+driver's, in the known case — and it happens before the first line a start prints once its backends
+are up (only a port fallback or a stale pack warns earlier), which is why the log stays silent. A
+connect succeeds, the port is the server's; every request then waits with no answer for as long as
+the process lives. A port genuinely in use is a different failure: another process holds it, and the
+start moves to the next free port under `--port-fallback` and says so, or else says it cannot listen
+and ends.
+
+The known case is the AMD driver's `VK_LAYER_AMD_switchable_graphics` implicit Vulkan layer, on a
+laptop with an AMD integrated GPU beside an NVIDIA discrete card. On that combination the layer
+hangs the Vulkan loader's physical-device enumeration — a silent stall in one run, a tight
+`Trimming device count from 2 to 1` loop in another — with the NVIDIA layers
+(`VK_LAYER_NV_optimus`, `VK_LAYER_NV_present`) exonerated by test and both cards' devices
+enumerable once the AMD layer is off (#862). The switch is the layer's own, documented in its
+manifest, and `setx` sets it once for the user:
+
+```text
+setx DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1 1
+```
+
+The environment a process reads is the one it was started with, and `setx` writes only the user's
+master environment: a terminal already open keeps the old value, and so does the desktop app,
+whose child server inherits it. Start the server again from a new terminal, or quit and reopen
+the app. A start that carries the switch answers HTTP in milliseconds, the Vulkan module loads
+beside the CPU ones, and the NVIDIA card works through Vulkan as before. The CUDA pack is a second
+route to the same card that does not go through Vulkan at all. Renaming a module (`ggml-vulkan.dll`
+to `ggml-vulkan.dll.off`) is the heavier escape: it disables the backend rather than the driver's
+fault, on every machine the folder is copied to, and the next install puts it back.
+
+Until the start says where it stopped itself — the per-module load lines and the start-time probe
+of #862 — an empty log beside a bound port is the signature to read.

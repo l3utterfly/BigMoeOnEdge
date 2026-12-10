@@ -16,6 +16,35 @@ The cases are in three groups: [still open](#still-open), [fixed](#fixed), newes
 
 ## Still open
 
+### Windows, a long context: the first request fails with `CUDA error: unknown error` (#759, #806)
+
+**Seen on** 0.50.1, Windows, a laptop with a 12 GB NVIDIA card and 32 GB of RAM, a 10 GB model
+with `--auto` at a 128K context. The load takes about 100 s, ends with about 500 MiB of system
+memory free, and the first request fails inside the CUDA backend.
+
+**How to recognise it.** The log says `expert host buffer: ... copied into Vulkan_Host` although
+the run computes on `CUDA0` (`ggml_vulkan: Failed to allocate pinned memory` just above), then
+`cudaMalloc failed: out of memory` for the device cache with several GB of the card free, then
+dozens of `the ... MiB device expert cache did not fit beside the context`, the later ones after
+`failed to allocate CUDA_Host buffer`.
+
+**Cause.** Three, the first two confirmed in the code:
+- The plan named the card's Vulkan view for the experts' host copy (the slower of the card's two
+  backends), which llama.cpp does not run; its pinned allocation failed and the 9.7 GB copy was made
+  in ordinary memory.
+- A context the host refused was retried with a smaller device cache, which frees nothing on the
+  host: 40 retries down to a 1 MiB cache.
+- Windows refuses an allocation it cannot commit (RAM plus the page files) however much memory is
+  free, and the copy was checked against the free memory only. Reports from others say that on
+  Windows device memory counts against the commit limit too; on the reporter's machine this is not
+  yet confirmed.
+
+**Fix.** In the release after 0.51.2: the plan sees each card once, so the copy goes to the card that computes; it is made only where it
+leaves the commit limit room for the device cache and the run, and a refusal of the host's lets go
+of the copy and narrows the graph instead of shrinking the cache. Waiting for the reporter's run.
+
+**Workaround.** A shorter context, or a larger page file.
+
 ### The CUDA pack extracted beside `bmoe-cli`: the card is never used
 
 **Seen on** 0.40.2, Linux, the release archives used by hand: a 12 GB card, 128 GB of RAM, a model
@@ -53,7 +82,210 @@ desktop app is not affected: it installs the pack itself.
 - **Workaround.** Raise the limit for the shell that starts the engine
   (`sudo prlimit --pid $$ --memlock=unlimited:unlimited`): 8.72 tok/s, 91.1 % cache hits.
 
+### Windows with an NVIDIA card: every answer ends the server inside the graphics driver
+
+- **Seen on** 0.47.2 (and the version before it), Windows, a 6 GB laptop card with the CUDA pack,
+  driver 572.42, 16 GB of RAM, several MoE models streamed from flash.
+- **How to recognise it.** The server ends at every answer. The crash dump names `nvcuda64.dll`, the
+  same function on two engine versions. The settings have `moe-stream` and `release-mmap` both on.
+- **Cause.** Not confirmed in the code. The reporter turned `release-mmap` off and the crashes
+  stopped with streaming still on. The engine releases the model file's mapping only once no weight
+  it saw on the host still points inside it; a read by the device's driver is not something that
+  check sees.
+- **Changed in** the release after 0.49.0: `--auto` keeps the mapping whenever a card with memory
+  of its own holds layers or the expert cache; a device that only computes the prompt does not count.
+- **Workaround.** Set `release-mmap` off. A newer NVIDIA driver is also worth trying.
+
+### AMD discrete cards in a container: device lost, a load that stops, slow decode (#775)
+
+**Seen on** 0.50.1, Linux in Docker, two AMD discrete cards (32 and 16 GB), Vulkan and ROCm packs,
+`--auto`, IQ3_S and IQ4_XS models. Four symptoms: `ggml_vulkan: device lost` on most benchmark runs;
+with the ROCm pack the server never finished loading after the layers-offloaded line; with one card
+the container's memory limit ended the process; and where it ran, 4 tok/s decoded against 30 for
+llama.cpp on the same machine.
+
+**How to recognise it.** The Plan screen (or `--explain`) shows the cards read as sharing the host's
+memory (`shared-pool`) or the experts streamed with room on the cards; the log has `device lost`.
+
+**Cause.** Not confirmed: no AMD discrete card has run here and the report has no logs. Likely: a
+discrete card on Vulkan settled as shared memory by a noisy reading inside the container; an 8192-token
+pass over a 32k prompt ending in the driver's watchdog; the load's copy of the weights silent in a
+container's log while it runs.
+
+**Mitigated in** 0.51.1: Vulkan's driver answers whether a card is discrete; a device lost fails the
+turn cleanly and narrows the next plan's graph; the load logs its progress (CHANGELOG). The memory
+limit case is not addressed yet: the plan's margin is what covers what a backend allocates on its own.
+
+**Workaround.** `--ubatch 512` keeps each pass as small as llama.cpp's default. With 0.51.1, the log
+lines `model load: weights N% copied` say whether a load is slow or stuck.
+
 ## Fixed
+
+### Hugging Face: every build of a repository is "incomplete", or "runs here without streaming" (#854)
+
+- **Seen on** 0.53.0, the phone app, `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`.
+- **How to recognise it.** Each model of the repository is listed as `2 shards · incomplete` with
+  Download off ("Shards are missing from the repository"), and checking one says "Runs here without
+  streaming", `plain mmap`, `cannot read gguf: .../tmp/inspect-1/...`.
+- **Cause.** Confirmed on the repository: its builds' second file is one table they all share, kept once
+  under another name (`ngram/...`) for the reader to link as the shard. The listing grouped shards by
+  name only.
+- **Fixed in** 0.53.1: the server reads the split keys of the repository's lone files and completes a
+  set with the one that declares itself its missing shard.
+- **Workaround.** Download the build and one table by hand, save the table as
+  `<build>-00002-of-00002.gguf` beside it, and open it from the models folder.
+
+### Android, Snapdragon NPU: a 35B model freezes and reboots the phone at load (0.52.0; possibly #830)
+
+- **Seen on** 0.52.0, a 12 GB phone with a Snapdragon NPU, Qwen3.6-35B-A3B Q4_K_M streamed with `--auto`,
+  about 2.7 GiB available after the load. Reproduced on our test phone; #830 (another phone with the same
+  NPU) matches the symptom but its log was not seen.
+- **How to recognise it.** The plan says the stream's cache moves onto `HTP0` and that a prompt borrows
+  its memory for 4096-token passes; the log then says `MoE cache: the HTP0 compute buffer has no room past
+  what small batches use, ... MiB of its own` and `HTP0 compute buffer size = 2852 MiB`. The phone stops
+  answering a few seconds later.
+- **Cause.** Confirmed in the log and the code: a lent cache must sit inside the device's compute buffer,
+  and the NPU's backend allocates buffers of at most 512 MiB, so the 2.2 GiB cache was allocated beside a
+  compute buffer widened for the lend: about 5 GiB on 2.7 GiB available.
+- **Fixed in** 0.52.3: the plan lends the cache only where it fits in one buffer the
+  device allocates. 0.52.2 did not move the cache to the NPU in our runs, but its rule is the same.
+- **Workaround.** Devices `cpu`, or `--no-device-cache-lend`.
+
+### Android, Snapdragon NPU: the prompt always runs on the CPU (0.52.0 to 0.52.2)
+
+- **Seen on** 0.52.0 to 0.52.2, phones with a Snapdragon NPU, any model with a device prefill.
+- **How to recognise it.** The log's check before the first prefill refuses `HTP0` (its answers match the
+  CPU's on almost no position), and every later load plans the prompt on another device or the CPU.
+- **Cause.** Confirmed on a phone (a fusion switched off by the backend's own option brought the
+  answers back) and in the code: llama.cpp's Hexagon 2.0 drops a fused-away output that only a later part
+  of a split graph reads, and the device prefill splits each layer at its routing.
+- **Fixed in** 0.52.3, by a commit on the fork's Hexagon backend ([seam.md](seam.md)).
+- **Workaround.** None in the app; the CLI can set `GGML_HEXAGON_OPFUSION` to a mask without bit 262144.
+
+### Android, Snapdragon NPU: every load ends with exit 134 when the KV cache is `q4_0` (#831, #829)
+
+- **Seen on** 0.50.1 to 0.52.1, Android phones with a Snapdragon NPU, KV cache type `q4_0` (Settings,
+  Quality trades), any model, with devices `auto` or `cpu`.
+- **How to recognise it.** The load stops at Placement; the app says "The engine stopped unexpectedly
+  (exit 134)". The server's log ends with `pre-allocated tensor (cache_k_l… (view)) in a buffer (HTP0)
+  that cannot run the operation (SET_ROWS)`.
+- **Cause.** Confirmed on a phone and in the code: the plan's capacity fitter places the KV cache with
+  its layers, on the NPU, whose backend writes cache rows in F32, F16 and Q8_0 only. With devices `cpu`
+  the fitter was handed no list, which llama.cpp reads as every device.
+- **Fixed in** 0.52.2: a run on the cores is fitted on the cores, and a device that cannot write the
+  cache's type keeps the cache on the host, in the plan and in the run.
+- **Workaround.** Keep the KV cache type at the default `q8_0`.
+
+### Windows: an uncapped `--auto` stops before the first token, memory used up (#817)
+
+- **Seen on** 0.51.2 and 0.52.0, Windows (an ARM laptop and an x86 laptop, 15-16 GB), streaming
+  with the expert cache in host memory.
+- **How to recognise it.** Available memory falls to almost nothing during the first prompt and no
+  token comes; `phase=session-ready` in the log reports less memory free than the
+  `expert streaming ON ... cache=` budget. A run with `--cache-ceil-mb` finishes.
+- **Cause.** On Windows the expert cache is ordinary memory the system cannot drop (#528 leaves the
+  offer off there). The plan sized it from what was free before the open, which then took 1.5 to
+  2.1 GB more than it priced, so the first prompt filled the cache past free memory before the
+  decode-time brake could act.
+- **Fixed in** 0.52.2: once the session is open, the cache is fitted to what is free less
+  a margin, on every platform (`cache fit` in the log). Why the open costs more than the plan
+  prices is still open.
+- **Workaround.** `--cache-ceil-mb` at what `phase=session-ready` reports free, less ~300 MiB.
+
+### Linux: the expert cache never grows, and every answer re-reads the experts from the drive (#837)
+
+- **Seen on** 0.52.0, a Linux desktop with 48 GB of RAM and a 12 GB card, Qwen4-35B-A3B UD-Q5_K_XL
+  (40.2 GiB in two files) with `--auto --mtp`: 4.0-4.5 tok/s, where llama.cpp decodes the same file at ~27.
+- **How to recognise it.** The process's `RssFile` stays near the model's size after load (33.8 GB here),
+  its `RssAnon` stops far below the planned cache (6-7 GB of 19.5), the drive reads at hundreds of MB/s
+  through every answer, and the `decode cost` line names a cache smaller than the one `expert streaming
+  ON` opened with.
+- **Cause.** Confirmed in the code and in the reporter's load log. The model is smaller than the RAM, so
+  llama.cpp reads it ahead at load (the size check of [seam.md](seam.md) §3d compares with the whole RAM on
+  Linux), and on Linux that read maps every page into the process (`MAP_POPULATE`). The mapping stays for
+  the run (here the MTP head, the Engram table left mapped and the card's layers each keep it), and the
+  page-cache advice the load gives afterwards cannot drop pages that are mapped. The experts were then in
+  memory twice, and the kernel, short of memory, dropped the copy it may drop: the cache.
+- **Fixed in** 0.52.2: once the streamer has taken the experts over, their pages leave the
+  mapping (`expert pages: N MiB of the model's mapping handed back`).
+- **Workaround.** None tested.
+
+### Qwen4-35B-A3B fails as soon as its download starts: 404 (#826)
+
+- **Seen on** 0.52.0, every platform, from 2026-12-04.
+- **How to recognise it.** The catalog download of Qwen4-35B-A3B stops at once with an HTTP 404.
+- **Cause.** Confirmed against Hugging Face: on 2026-12-04 `ggml-org` renamed the repository the catalog
+  named to `ggml-org/Qwen4-35B-A3B-GGUF-old` and created a new one under the old name, a split
+  conversion with other digests. The commit the catalog pins is only in the renamed repository, so the
+  old name answers 404 for it.
+- **Fixed in** 0.52.1: the catalog names the same commit in `ggml-org/Qwen4-35B-A3B-GGUF-old`, the
+  same file, size and SHA-256.
+- **Workaround.** In "From Hugging Face", paste `ggml-org/Qwen4-35B-A3B-GGUF-old` and download its
+  Q4_K_M from there.
+
+### Android, a phone with an Adreno GPU: no model loads, error 139 and "unexpected end of stream"
+
+- **Seen on** 0.51.0, Android, a 12 GB phone with an Adreno GPU: every model load failed.
+- **How to recognise it.** The app shows exit code 139 and "unexpected end of stream". The system's
+  crash log (`adb logcat -b crash`) shows `bmoe-server` ended by SIGSEGV a few seconds after starting,
+  inside `libggml-opencl.so`, called from `ggml_backend_buft_get_max_size`.
+- **Cause.** Confirmed on the phone and in the code: 0.51.0 asked each integrated device for its
+  largest buffer while listing the devices, before any of them is opened. OpenCL answers that from a
+  context that only opening the device creates, so it read a null pointer and ended the server.
+- **Fixed in** 0.51.1: listing the devices reads only what each one declares, and
+  every question that needs the device is asked once it is open, the same way on every backend
+  ([hardware-planning.md](hardware-planning.md)).
+- **Workaround.** Stay on 0.50.1 or go back to it.
+
+### Gemma 4 answers start with `<|turn>model` and `<|channel>thought` (0.51.0)
+
+- **Seen on** 0.51.0, every UI and the API, with Gemma 4 (seen on the 26B-A4B): each answer began
+  with `<|turn>model`, `<|channel>thought`, `<channel|>`; with thinking on, the reasoning was in
+  the answer instead of beside it.
+- **How to recognise it.** The answer carries the template's own markers; the model and the
+  prompt are fine (the words after the markers are right).
+- **Cause.** The llama.cpp bump of 0.51.0 (#738) moved the chat parser to match a template's
+  special markers by token id. The engine handed it the output as text alone, so Gemma 4's
+  parser matched nothing and the raw stream was shown. Every parser that matches a marker by id
+  read the same way: by the code, also Qwen 3.5 and 3.6 (their template takes the Qwen3-Coder
+  parser, whose `<think>`, `</think>` and `<tool_call>` are markers the model's vocabulary
+  declares), where a reasoning span would stay in the answer and a tool call would not be read.
+  Qwen 3's parser matches text and was not affected. No test saw it: the vocabulary files llama.cpp
+  vendors for Qwen do not carry those markers, so a test over them matches them as text.
+- **Fixed in** 0.51.1: the output is parsed with the id of each token, and the generation prompt
+  tokenized, as llama.cpp's own chat session does. `chat_turn_parse` checks it for every family
+  llama.cpp vendors a template and vocabulary for; for a family whose vendored vocabulary lacks
+  its markers (Qwen 3.5) only a real model file passed to the gate checks the id path
+  ([seam.md](seam.md)).
+- **Workaround** on 0.51.0: 0.50.1.
+
+### Linux, an NVIDIA card on an older driver: the plan runs on Vulkan, not CUDA (#694)
+
+- **Seen on** 0.46.1 and 0.47.2, Linux (Debian 13, driver R550), a Turing desktop card with the
+  CUDA pack installed: the plan used the card through Vulkan.
+- **How to recognise it.** The plan marks the CUDA device unusable, its probe ended; running it by
+  hand (`bmoe-cli --probe-device CUDA0`) ends in `PTX compiled with an unsupported toolchain`. The
+  driver (`nvidia-smi`) is older than R575 and the card is not an RTX 30, 40 or 50.
+- **Cause.** Confirmed by the reporter: the pack shipped the card's architecture as PTX from CUDA
+  12.9, which only a driver from R575 compiles. The same backend built with CUDA 12.4 ran on R550:
+  44.5 tok/s on CUDA against 29.7 on Vulkan (a 35B-A3B Q4_K_M).
+- **Fixed in** 0.50.2: the pack carries machine code for every architecture of its list, which any
+  driver from R525 runs ([backends.md](backends.md#which-nvidia-drivers-the-cuda-pack-runs-on)).
+- **Workaround** on 0.50.1 and earlier: a driver from R575, or the CUDA backend built from source
+  with the machine's own toolkit.
+
+### Windows: no model loads after an update, and Settings says the graphics pack is installed
+
+- **Seen on** 0.47.2, Windows, a 6 GB laptop card, the app updated from 0.42.0: the plan asked for
+  the card, no model loaded, and Settings showed the CUDA pack as "Installed".
+- **How to recognise it.** `GET /api/backends` lists the pack with `installed_version` older than
+  the app, `current: false`, and the engine registered only Vulkan and the CPU.
+- **Cause.** Confirmed in the code: the engine loads only its own release's packs (since 0.47.0),
+  and Settings showed "Installed" from the pack's files alone, never from its version.
+- **Fixed in** the release after 0.49.0: Settings names the installed pack's version, says when the
+  engine does not use it, and offers to install it again; the first run offers it as missing.
+- **Workaround.** Install the pack again from Settings (or `POST /api/backends/cuda/install`) and
+  restart the engine.
 
 ### Plain chat answers like an agent: thinking about tools, a work report at the end
 

@@ -16,7 +16,7 @@ model's own tensors rather than on stand-ins.
 |---|---|---|
 | What fits where (layers per device, context and compute reservations) | llama.cpp's capacity fitter, a `no_alloc` load of the real file | yes, sizes only |
 | `--io-threads`, `--no-odirect`, `--release-mmap` | the storage probe, reading the model file itself at its own expert slice size | yes |
-| Prefill device | one real layer of the model at 128 tokens (Step 3), then a short real prefill compared against the host at load | yes |
+| Prefill device | one real layer of the model 512 tokens wide, the narrowest graph a plan computes a long prompt in (Step 3), then a short real prefill compared against the host at load | yes |
 | `--threads`, host and device bandwidth | a GEMV sweep on synthetic bytes encoded in the model's quant format; for `--threads`, once a front-end kept a verdict, the model's own decode on the first answer (Step 2) | format only; with a verdict, yes |
 | Host and device rate on the experts and on the dense matrices | one real layer of the model at one token (Step 3) | yes, its matmuls |
 | Cache size against resident dense groups | seconds saved per byte, with the hit rate read off the model's own routing record (Step 1), or on a first load credited **linearly** in the fraction of the expert set held | with a record, yes; on a first load, no: a coefficient |
@@ -209,7 +209,8 @@ output with the gates (`bmoe_moe_gates`), since every knob here is lossless.
   `Session::measured_knobs()` as each knob's verdict comes in. The front-ends keep it beside the
   model's routing record, one `.knobs` file per model fingerprint with a line per machine
   (`hardware_fingerprint`: cores, core classes, total memory, each device's name and own memory) and
-  engine version. Every front-end arms the trial on its `--auto` plans and writes the verdict
+  engine version; keeping a record drops that machine's lines from another engine, which no plan of
+  this one reads. Every front-end arms the trial on its `--auto` plans and writes the verdict
   (`ModelRecords`, in the folder the front-end names: the per-user data folder by default). `core/`
   reads no environment.
 - **Read back.** `probe_and_plan` matches the record to this machine and engine
@@ -260,18 +261,23 @@ unchanged plan.
   as `mul_mat`, each matrix with an input of its own width - so no dataflow, no norms and no
   attention arithmetic, which is the stated limit. The bytes are the file's, read once. At one token
   a pass reads enough disjoint sets of k experts, and enough copies of the dense matrices, to outrun
-  the last-level cache (64 MiB of each, at most 256 MiB of experts held, 16 copies); at 128 tokens a
-  subset of the experts gets the per-expert batch a 128-token prompt gives the whole set
-  (`128 * k / n_expert`), so the kernels run at the prompt's own intensity. Samples are 0.15 s each,
+  the last-level cache (64 MiB of each, at most 256 MiB of experts held, 16 copies); at 512 tokens, the
+  narrowest graph a plan computes a long prompt in (`PlannerPolicy::ubatch_min`, `k_wide_batch`), a
+  subset of the experts gets the per-expert batch a 512-token prompt gives the whole set
+  (`512 * k / n_expert`), so the kernels run at the prompt's own intensity. Until 0.50.0 it was taken 128 tokens wide, a regime no planned
+  prompt runs in: a 128-expert top-8 layer gives each expert 8 tokens there, and Metal on an Apple M5
+  ran Inkling 2 Mini's layer at 0.8x the cores 128 wide and 7.9x 512 wide (8 and 32 tokens an expert),
+  so the plan kept on the cores a prompt Metal ran 4.5x faster. Samples are 0.15 s each,
   every pass ends with a read of its result (a backend that queues work is timed on doing it, not on
   accepting it), and everything is freed on every path. It runs in the isolated child with the other
-  device probes; the facts line is `v=2` and carries `expert=` and `dense=`.
+  device probes; the facts line is `v=4` and carries `expert=`, `dense=` and `pr=` (each prompt width
+  with its rate).
 - **Correctness first.** Every backend computes the same bytes on the same inputs, and a device too
-  far from the right result at one token is refused for good (`identity_ok = No`); at 128 tokens it
+  far from the right result at one token is refused for good (`identity_ok = No`); at prompt width it
   is not armed for the prefill. The right result is computed: the compared nodes (the first decode
   group, and the first four tokens at width) in double precision from the dequantized weights. A
   device passes within twice llama.cpp's per-op NMSE bound of it (`k_max_nmse_device`, 1e-3) at one
-  token, and within 1e-2 at 128 tokens (`k_max_nmse_device_wide`, a bound that leans towards the
+  token, and within 1e-2 at width (`k_max_nmse_device_wide`, a bound that leans towards the
   device): a backend runs the wide matmul with another kernel, whichever reference it is judged by
   (the exact result, the host, or the synthetic matmul of a model with no readable layer). Metal on an
   Apple M5 measured 2.4e-3 on OLMoE Q4_K_M's attention at width, a model whose prompt computed there lost what the models inside 1e-3 lost (KL 0.004 against the host,
@@ -443,7 +449,19 @@ without a device of their own, an unchanged plan.
   makes, since a device cache fills out of the session's counters). A side measured stands at its
   measurement (`MeasuredKnobs::device_cache_tps`, `no_device_cache_tps`), and the other takes over
   only where its price, or its own measurement, is past that by `min_backend_win`; the cache holds
-  inside it.
+  inside it. Every load also records the prompt rate of the side it ran
+  (`device_cache_prompt_tps`, `no_device_cache_prompt_tps`, over the prompts as wide as a device
+  computes one; the fitter's placement counts as the side without a cache). Once both sides have one,
+  a request's time decides, on a card as on shared memory (`request_costs`): on a rented 16 GB card
+  with Qwen3.6-35B the cache decoded 52 tok/s against the fitter's 56.8 and computed a 4612-token
+  prompt at 1252 tok/s against 1896. The two prompt rates count only where they were measured on
+  prompts alike in length, within a doubling (`prompt_lengths_alike`, `*_prompt_at`): a prompt's rate
+  grows with its length, and on another rented 16 GB card a cache timed on a 40-token prompt read 63
+  tok/s against the fitter's 571 on 4612 tokens, where it computed those 4612 at 1890. Otherwise the
+  decode decides; no load is opened only to time a prompt. On a machine whose devices read the host's memory (`shared_device_cache`),
+  once both sides have one a request's time decides, its prompt as this machine's requests bring one: a
+  cache there decoded Qwen3.6-35B 40% faster than the stream and computed a 1505-token prompt at 255
+  tok/s against 470, by the same length rule.
 - **The one side decided inside its first load**: where a model held in memory can run on a device
   that reads the host's memory, the load that opens it there already decodes it on the device and on
   the cores to compare their answers, so it times both and keeps the faster
@@ -491,8 +509,8 @@ without a device of their own, an unchanged plan.
   arm no trial too. It keeps, in `MeasuredKnobs`: `decode_compute_s`, the median window's compute
   per token (the wall less the flash waits and the cache's management, the CSV's `compute_ms`);
   `decode_threads`, the count it ran at; `decode_hit`, the cache's hits over the same windows, at
-  `decode_cache_mib`, the host cache's budget then; and the placement, `decode_gpu_layers` and
-  `decode_device_cache_mb`. They are keys of the same `bmoe-measured-knobs 1` line, which an older
+  `decode_cache_mib`, the host cache's budget then; and the placement, `decode_gpu_layers` (-1: every
+  layer, a model held whole on its devices) and `decode_device_cache_mb`. They are keys of the same `bmoe-measured-knobs 1` line, which an older
   engine reads past and which, missing, read as not measured. A later load's figure replaces the
   whole measurement, never half of it, and it counts in `verdicts()`, so the front-end keeps it.
 - **How the plan uses it** (`planner.cpp`, `calibrate_decode_cost`). Only for the configuration it
@@ -542,8 +560,39 @@ to the device bound (`ubatch_max_device`) takes more of the card's memory than i
 experts would use (`width_narrow` and its rates,
 [hardware-planning.md](hardware-planning.md#the-widest-graph)), and where a model held in memory runs
 on a machine whose device reads that same memory, on the cores or every layer on the device
-(`shared_device_tps`, `no_shared_device_tps`,
-[hardware-planning.md](hardware-planning.md#a-model-held-in-memory-on-a-device-that-shares-it)).
+(`shared_device_tps`, `no_shared_device_tps`, and the prompt rates `shared_device_prompt_tps`,
+`no_shared_device_prompt_tps` the load that compared the answers timed,
+[hardware-planning.md](hardware-planning.md#a-model-held-in-memory-on-a-device-that-shares-it)), and
+where a device expert cache's misses upload from, a copy of the experts in the device's own host memory
+or the file's mapping (`staging_tps`, `no_staging_tps`), and whether and with which draft a model drafts (`spec_tps` for its own head, `drafter_tps` for a paired draft
+model, `no_spec_tps` without, and the prompt rate each served, `spec_prompt_tps`, `drafter_prompt_tps`,
+`no_spec_prompt_tps`, which a request of the machine's mix is weighed by; each draft's acceptance and width, `spec_accept`/`spec_draft`,
+`drafter_accept`/`drafter_draft`, which the plan prices its other widths from; the draft model's pass
+per verify step on each home with the width it was measured at, `drafter_pass_device_s`/`_draft` and
+`drafter_pass_host_s`/`_draft`, kept by any load that drafted with it and read by where the plan puts it,
+[hardware-planning.md](hardware-planning.md#where-a-draft-file-is-computed); the draft context
+being created with the target's,
+[hardware-planning.md](hardware-planning.md#a-model-held-in-memory-drafting-with-its-own-head)).
+On a rented card shared with other tenants, the probe that compares the two upload paths named one on
+a load and the other on the next, for 66 against 44 tok/s; once both sides are timed, the rates decide.
+A record from an earlier build may also hold `host_call_tps` and `no_host_call_tps`, from a lookup inside
+the device's graph that is gone; they are read past.
+
+The record also keeps what the last warm of a device expert cache cost (`warm_experts`, `warm_s`), not a
+side but the rate the next plan prices a warm at
+([hardware-planning.md](hardware-planning.md#a-device-expert-cache-warmed-at-load)). Whatever side a load
+times, it is kept at what it decoded less the rate probe's settling window, so both sides are compared once
+their cache is warm.
+
+A load that drafts times no side but the draft's own (`spec_tps`, `drafter_tps`). Its tokens per second
+count the drafts its verifies accepted, so its rate compares with no side timed without them: on a rented
+24 GB card an n-gram load recorded 151.6 tok/s for the file's mapping against 105.3 for the experts' copy,
+and every load after turned the copy off and decoded 30-40% slower. The session does not time it
+(`record_side_rate` keeps nothing else from a drafting load), and the experts' copy's rule does not ask such a
+load to time its unmeasured side, which also waits while a load times a draft. The device tier's, the width's and the shared-memory device's rules
+never serve a side in order to time it: they serve the side measured or priced faster and time that, so a
+drafting load serves what a load without drafts would. The side stays named on such a load, untimed, so a
+failed open still counts against it.
 
 That last move also carries a word that is not a rate: whether the model's answers on the device
 matched the cores' (`MeasuredKnobs::device_answers`, `device_answer=<device>:<confirmed|differs>`, one
@@ -575,7 +624,8 @@ serves the side it prices faster, and lets the served load time that side:
   device's prompt-wide rate plus, per pass, the upload of the experts that are not on the device
   (`prompt_gather_seconds`), which a narrower graph pays once per pass. The shared-memory device's is
   the same request at the rates each processor probed on a real layer of the model, one token wide
-  and as wide as a prompt.
+  and as wide as a prompt, until the load that compared the model's answers has timed both sides on
+  the model itself; then it is that load's rates, by that load's rule (`bmoe/serving_side.h`).
 - **A request is this machine's own, weighed with a default.** The prompt tokens prefilled and the
   tokens decoded per request are recorded on every load that answers one (`MeasuredKnobs::mix_*`),
   and weighed with `PlannerPolicy::mix_prompt_tokens_default` against `mix_gen_tokens_default` (4096
@@ -608,12 +658,23 @@ serves the side it prices faster, and lets the served load time that side:
   ratio between them stays the price's until both are measured.
 - **The side in force holds inside the margin.** The other side takes over only where it is faster
   by `min_backend_win`, on its price or its measurement, so the same figures weighed again do not
-  swing a decision from one load to the next (`width_held` records the width a load ran).
+  swing a decision from one load to the next (`width_held` records the width a load ran). Every
+  decision fixed at load settles by the same rule (`challenger_wins`, `bmoe/serving_side.h`): each
+  side a cost in seconds, at its measurement where a load timed it and its price otherwise, and the
+  failed opens below. The experts' copy passes no margin once both its sides are timed: neither was
+  served as decided, so neither is in force.
 - **A side that cannot be opened.** A load whose side fails to open opens the plan's other side in
   its place (`EngineHost::OpenFallback`) and the failure is counted against the side
   (`MeasuredKnobs::*_unviable`). One failure may be the machine's moment (another program holding
   the card's memory, a driver's hiccup): the plan may name the side once more, the other still
-  behind it. At `MeasuredKnobs::unviable_max` (two) the side loses in every plan made on the record.
+  behind it. At `MeasuredKnobs::unviable_max` (two) the side loses in every plan made on the record;
+  where both sides of a decision have, the side in force stands, as there is nothing surer to open
+  (until 0.51.1 that case went to a side each decision picked for itself).
+  A whole model moved onto a device that shares the host's memory has its other side in the
+  configuration itself (`RunConfig::fallback`), so every front-end, the CLI included, opens the
+  cores in the same load where the device cannot open it. That failure counts as two at once and
+  keeps the room the device reported (`shared_device_unviable_free_mib`): the device is named again
+  only once it reports more than that by `shared_device_regrowth` (10%).
   A rate measured for the side clears the count, and a new engine version starts a new record.
 - **The device cache's CPU share is a person's setting.** It is fixed when the context is created,
   and no price of it held: where the cache never fills, llama.cpp computes no miss on the host and
@@ -662,6 +723,29 @@ the session has opened, not after the first answer. A new engine version starts 
 about another device leaves this one alone); on a 16 GB Apple-silicon laptop, two loads killed while
 opening left `MTL0:unconfirmed` 1 then 2, the plan armed Metal after the first and not after the
 second, and a load that finished wrote `MTL0:kept`.
+
+### A device that failed under the graph
+
+A compute backend that loses its device in the middle of a graph throws from inside `llama_decode`
+(ggml's Vulkan backend does on a device lost). The session catches it around a turn's prefill and
+decode, and fails the turn like a decode that returned an error: not recoverable, so the server closes
+the session and says why rather than counting a turn that will never end (#775). Where the throw came
+from a prompt pass and a device computes part of the graph, the width that pass ran at is written to
+the model's record
+(`device_failed_width=<n>`, the narrowest any load failed at, scoped to this machine and engine like
+every other measurement), and the next plan hands the device half of it (`cap_failed_width`, a
+Measured `ubatch` decision that names the failure, and a width trial armed against the wider width
+is dropped). A failure at that width halves it again. A throw from anything else in a turn (a decode
+step, a host allocation, an image encoder) fails the turn the same way and records nothing: the width
+the plan narrows is the prompt's, and only a prompt pass can say it was too wide.
+
+The width is the lever because it is the work one graph hands a device: a pass 8192 tokens wide over a
+32k context is one attention node of several TFLOP, a single dispatch a driver's job watchdog may end.
+Nothing here names a backend, a vendor or a timeout: the plan narrows only on a failure this machine
+recorded, so a machine whose backend never fails plans as it did. A `ubatch` typed by hand stands.
+Tested by `knob_trial_test` (the record, merged as the narrowest) and `planner_test` (half the width
+after a failure, nothing past twice the width, a typed width kept). Not yet seen on a real device
+lost: no AMD discrete card has run here.
 
 ## What the planner looks like afterwards
 

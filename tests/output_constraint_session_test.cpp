@@ -79,6 +79,7 @@ struct GrammarOracle {
     const llama_vocab * vocab = nullptr;
     std::unordered_map<std::string, llama_token> piece_tokens;
     bmoe::ThinkControl control = bmoe::ThinkControl::None;
+    bool parallel = false;
 
     explicit GrammarOracle(const std::string & path) {
         auto params = llama_model_default_params();
@@ -93,6 +94,7 @@ struct GrammarOracle {
         }
         templates = common_chat_templates_init(model.get(), "");
         control = bmoe::detail::probe_think_control(templates.get());
+        parallel = bmoe::detail::template_parallel_tool_calls(templates.get());
     }
 
     common_chat_params render(const bmoe::GenerateRequest & req) const {
@@ -100,7 +102,8 @@ struct GrammarOracle {
             req.messages.empty() ? std::vector<bmoe::ChatMessage>{{"user", req.prompt}} : req.messages;
         common_chat_templates_inputs inputs;
         bmoe::detail::build_turn_inputs(inputs, bmoe::detail::to_common_messages(messages), req.think, control);
-        if (!req.messages.empty()) bmoe::detail::add_tools(inputs, req.tools, req.tool_choice);
+        if (!req.messages.empty())
+            bmoe::detail::add_tools(inputs, req.tools, req.tool_choice, req.parallel_tool_calls, parallel);
         inputs.json_schema = req.json_schema;
         return common_chat_templates_apply(templates.get(), inputs);
     }
@@ -328,6 +331,44 @@ void speculation(const std::string & model, const GrammarOracle & oracle) {
     const auto ordinary = generate(*session, request("", 8));
     check(ordinary.result.ok && !ordinary.result.cancelled,
           "ordinary generation remains usable after constrained speculative turns", ordinary.result.error);
+
+    // A greedy request that names only some sampling fields still drafts: a field it leaves out is off,
+    // so a client that sends `temperature: 0` and no penalties, as most do, keeps the draft (#762).
+    auto greedy = req;
+    greedy.clear_kv = true;
+    greedy.sampling = bmoe::RequestSampling{};
+    greedy.sampling->temp = 0.0f;
+    const auto greedy_out = generate(*session, greedy);
+    check(greedy_out.result.ok && greedy_out.result.summary.drafted_steps > 0 && greedy_out.pieces == drafted.pieces,
+          "a greedy request that sends only its temperature drafts as before",
+          greedy_out.result.error + " drafted_steps=" + std::to_string(greedy_out.result.summary.drafted_steps));
+    greedy.sampling->repeat_penalty = 1.0f;
+    greedy.sampling->frequency_penalty = 0.0f;
+    greedy.sampling->presence_penalty = 0.0f;
+    const auto neutral_out = generate(*session, greedy);
+    check(neutral_out.result.ok && neutral_out.result.summary.drafted_steps > 0 && neutral_out.pieces == drafted.pieces,
+          "a greedy request that spells out neutral penalties drafts as before", neutral_out.result.error);
+
+    // A request that samples keeps the draft: each draft is checked against the request's own draw
+    // (accept()), so nothing marks its conversation and the turns after it draft as before. That it
+    // draws what it draws without speculation is request_controls' check.
+    auto sampled = request("", 16);
+    sampled.sampling = bmoe::RequestSampling{};
+    sampled.sampling->temp = 1.0f;
+    sampled.sampling->seed = 1234u;
+    const auto drawn = generate(*session, sampled);
+    check(drawn.result.ok && !drawn.result.generated_text.empty(), "a sampling request on a drafting session decodes",
+          drawn.result.error);
+    auto followed = req;
+    followed.clear_kv = false;
+    const auto follow = generate(*session, followed);
+    check(follow.result.ok && follow.result.summary.drafted_steps > 0, "the conversation that sampled keeps its draft",
+          follow.result.error);
+    auto renewed = req;
+    renewed.clear_kv = true;
+    const auto fresh = generate(*session, renewed);
+    check(fresh.result.ok && fresh.result.summary.drafted_steps > 0 && fresh.pieces == drafted.pieces,
+          "a new conversation drafts again, as before", fresh.result.error);
 }
 
 void streamed_identity(const std::string & model, bool sampled, const GrammarOracle & oracle) {
@@ -393,6 +434,29 @@ void request_controls(const std::string & model) {
           "request controls: a request's seed reproduces its answer");
     check(generate(*greedy, plain).result.generated_text == ref,
           "request controls: the next request without sampling decodes as before");
+
+    // The same request with speculation armed draws as it does without (#618). The n-gram source is
+    // held to the longest match it allows, and no run that long occurs twice in the rendered prompt
+    // and this short answer, so it never drafts (drafted_steps is checked) and every token is drawn by
+    // the request's own chain, in the same order: the identity is structural, not one a wide verify
+    // batch could move (docs/ngram.md). The second check keeps it from holding for the boring reason,
+    // a sampled answer that is the greedy one.
+    auto spec_cfg = config(model, false);
+    spec_cfg.spec.source = bmoe::DraftSource::ngram;
+    spec_cfg.spec.draft_max = 3;
+    spec_cfg.spec.ngram_min_match = bmoe::SpecConfig::ngram_match_limit;
+    spec_cfg.spec.ngram_max_match = bmoe::SpecConfig::ngram_match_limit;
+    auto speculating = bmoe::Session::open(spec_cfg, error);
+    check(speculating != nullptr, "request controls: a speculating session opens", error);
+    if (speculating) {
+        const auto drawn = generate(*speculating, req);
+        check(drawn.result.ok && drawn.result.summary.drafted_steps == 0 &&
+                  drawn.result.generated_text == first.result.generated_text,
+              "request controls: a request's sampling applies under speculation, draw for draw",
+              drawn.result.error + " drafted=" + std::to_string(drawn.result.summary.drafted_steps));
+        check(drawn.result.generated_text != ref,
+              "request controls: a sampled request is not decoded greedily under speculation");
+    }
 
     // A stop ends the answer before it, says which stop, and is never shown while it forms. Two
     // ASCII characters past the first: the fixture writes stray bytes too, which the answer's text
@@ -464,6 +528,66 @@ void request_controls(const std::string & model) {
           "request controls: the template renders a conversation outside a turn", err);
 }
 
+// The penalty parameters (#715) are the defaults of a request's own penalties, on real decodes: a
+// request that sets none samples as if it had sent the session's, one that sets its own wins, and in a
+// chat (the server's way, the KV kept) every turn gets the same as a request that names it each time.
+void session_penalties(const std::string & model) {
+    std::string error;
+    auto greedy = bmoe::Session::open(config(model, false), error);
+    auto sampled = bmoe::Session::open(config(model, true), error);
+    auto cfg = config(model, false);
+    cfg.sampling.presence_penalty = 1.5f;
+    auto penalized = bmoe::Session::open(cfg, error);
+    cfg = config(model, true);
+    cfg.sampling.presence_penalty = 1.5f;
+    auto sampled_penalized = bmoe::Session::open(cfg, error);
+    check(greedy && sampled && penalized && sampled_penalized, "penalties: the sessions open", error);
+    if (!greedy || !sampled || !penalized || !sampled_penalized) return;
+
+    const auto plain = request("", 24);
+    const std::string ref = generate(*greedy, plain).result.generated_text;
+    auto asked = plain;
+    asked.sampling = bmoe::RequestSampling{};
+    asked.sampling->presence_penalty = 1.5f;
+    const std::string want = generate(*greedy, asked).result.generated_text;
+    // The fixture repeats itself greedily; without that the checks below could not tell anything apart.
+    check(!ref.empty() && !want.empty() && want != ref, "penalties: a presence penalty changes the greedy answer",
+          ref + " | " + want);
+
+    const auto got = generate(*penalized, plain);
+    check(got.result.ok && got.result.generated_text == want,
+          "penalties: a request that sets no sampling gets the session's penalty", got.result.generated_text);
+    auto temp_only = plain;
+    temp_only.sampling = bmoe::RequestSampling{};
+    temp_only.sampling->temp = 0.0f;
+    check(generate(*penalized, temp_only).result.generated_text == want,
+          "penalties: a request that sets only a temperature keeps the session's penalty");
+    auto off = plain;
+    off.sampling = bmoe::RequestSampling{};
+    off.sampling->presence_penalty = 0.0f;
+    check(generate(*penalized, off).result.generated_text == ref, "penalties: a request's own penalty wins");
+    check(generate(*greedy, plain).result.generated_text == ref, "penalties: a session without them decodes as before");
+
+    // Sampling too: the session's temperature and seed, with its penalty, draw as the request would.
+    const auto drawn = generate(*sampled_penalized, plain), drawn_again = generate(*sampled_penalized, plain);
+    const auto drawn_asked = generate(*sampled, asked);
+    check(drawn.result.ok && drawn.result.generated_text == drawn_asked.result.generated_text &&
+              drawn_again.result.generated_text == drawn.result.generated_text,
+          "penalties: with a temperature, the session's penalty draws what the request's does, turn after turn");
+
+    // A chat: the second turn continues the KV, as the server's turns do.
+    auto first = plain, first_asked = asked;
+    auto second = plain, second_asked = asked;
+    second.prompt = second_asked.prompt = "y";
+    second.clear_kv = second_asked.clear_kv = false;
+    const auto p1 = generate(*penalized, first), p2 = generate(*penalized, second);
+    const auto a1 = generate(*greedy, first_asked), a2 = generate(*greedy, second_asked);
+    check(p1.result.ok && p2.result.ok && p1.result.generated_text == a1.result.generated_text &&
+              p2.result.generated_text == a2.result.generated_text,
+          "penalties: in a chat, every turn gets the session's penalty as if the request named it",
+          p2.result.generated_text + " | " + a2.result.generated_text);
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: bmoe_output_constraint_session_test <tiny-model.gguf>\n");
@@ -482,5 +606,6 @@ int main(int argc, char ** argv) {
     streamed_identity(argv[1], false, oracle);
     streamed_identity(argv[1], true, oracle);
     request_controls(argv[1]);
+    session_penalties(argv[1]);
     return failures ? 1 : 0;
 }

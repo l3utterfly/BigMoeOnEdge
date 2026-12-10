@@ -113,10 +113,29 @@ inline constexpr double k_prior_hit_ceiling = 0.92; // what the long-run lookups
 inline constexpr double k_prior_hit_cycles = 2.25;  // the cycles a cache needs for 63% of that
 HitCurve prior_hit_curve(uint64_t expert_bytes, uint64_t token_cycle_bytes, uint32_t points = k_hit_curve_points);
 
+// The (layer, expert) pairs the trace decoded, the most often first, as (layer << 16) | expert, with their
+// bytes summed in that order: what a device expert cache warmed at load should hold to miss least on this
+// model's own routing. The decoded tokens only, where the trace has any, since a prompt's wide batches touch
+// most experts once; ties keep the order of layer then expert, so the same trace gives the same list.
+ModelProfile::HotExperts hottest_experts(const RoutingTrace & trace);
+
 // Check that `trace` describes this model routed at `n_expert_used` (the run's effective top-k), and
 // set `model.hit_curve` from it. A trace that does not fit leaves the curve absent with the reason in
 // `model.hit_curve.rejected`, so the plan is the one it would be without a trace.
 // `half_life`: the eviction policy the run will use (replay_cache).
-void attach_routing(ModelProfile & model, const RoutingTrace & trace, uint32_t n_expert_used, int half_life);
+// `verify_widths`: the verify widths (1 + draft) to replay the trace at as well, into
+// `model.verify_curves` (verify_trace).
+void attach_routing(ModelProfile & model,
+                    const RoutingTrace & trace,
+                    uint32_t n_expert_used,
+                    int half_life,
+                    const std::vector<uint32_t> & verify_widths = {});
+// The trace as a speculative decode of `width` positions per step would ask it of the cache: every
+// `width` consecutive decoded tokens become one step, one batch per layer holding the union of the
+// experts those tokens picked there, the prompt's batches left as they were. `bytes_per_step` is the
+// expert bytes one step routes through, on average.
+RoutingTrace verify_trace(const RoutingTrace & trace, uint32_t width, uint64_t & bytes_per_step);
+// Sizes a verify curve is replayed at: coarser than the token's, since it only weighs a draft.
+inline constexpr uint32_t k_verify_curve_points = 16;
 
 } // namespace bmoe

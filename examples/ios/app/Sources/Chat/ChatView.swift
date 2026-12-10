@@ -2,7 +2,7 @@ import BmoeKit
 import PhotosUI
 import SwiftUI
 
-/// Chat (docs/screens.md, docs/chat.md): a conversation held by the server, plain chat on a phone,
+/// Chat (docs/screens.md, docs/agent.md): a conversation held by the server, plain chat on a phone,
 /// with its messages as the answer streams (the model's thinking folded above its answer, and the
 /// server's notices), and the composer under them.
 struct ChatView: View {
@@ -26,6 +26,18 @@ struct ChatView: View {
                 Button { showConversations = true } label: { Image(systemName: "sidebar.left") }
                     .tint(Palette.onShell)
                     .accessibilityLabel("Conversations")
+            }
+            // The open conversation's title, the conversations being a sheet a person has to open,
+            // and while it is answered the model writing it in small words under it (#803).
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 0) {
+                    Text(chat.current?.displayTitle ?? "New chat")
+                        .font(.ui(16, weight: .semibold)).foregroundStyle(Palette.onShell).lineLimit(1).truncationMode(.tail)
+                    if chat.running, let model = engine.info?.model?.label {
+                        Text(model).font(.ui(11)).foregroundStyle(Palette.onShellMuted).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .accessibilityElement(children: .combine)
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 HStack {
@@ -67,11 +79,7 @@ struct ChatView: View {
                         ItemView(item: item, answerAgain: item.id == chat.answerAgainOn, edit: { editing = $0 })
                     }
                     if chat.running && !(chat.items.last?.streaming ?? false) {
-                        HStack(spacing: Grid.s) {
-                            ProgressView().controlSize(.small)
-                            Text(chat.items.last?.kind == .user ? "Reading your message…" : "Working…")
-                                .font(.ui(14)).foregroundStyle(Palette.muted)
-                        }
+                        WaitingRow(prefill: chat.prefill)
                     }
                     ForEach(chat.decisions) { DecisionView(card: $0) }
                     if chat.deciding {
@@ -93,19 +101,19 @@ struct ChatView: View {
 
     private static let bottom = "bottom"
 
-    /// The welcome: the logo on a sheet over the seal's yellow rule, the promise that nothing
+    /// The welcome: Moe over the name, the promise that nothing
     /// leaves, and the question. A phone has no folders to give a job, so the line asks only for a
     /// question; with no model loaded the way to Models is under it (the composer says to load one).
     private var empty: some View {
         VStack(spacing: 12) {
-            SealedLogo(size: 64).padding(.bottom, 4)
             // The state while there is one to say ("No model loaded", "Loading the model…"); the
-            // promise that nothing leaves once a model can answer.
-            let said = StatusWords.say(.of(engine: engine, chat: chat), greet: true)
+            // promise that nothing leaves once a model can answer. Moe wears its mood.
+            let said = StatusWords.say(.of(engine: engine))
+            SealedLogo(mood: said.mood).padding(.bottom, 4)
             Text(said.text)
                 .font(.ui(15, weight: .medium)).foregroundStyle(said.mood == .alert ? Palette.warn : Palette.muted)
             Text("What shall we do?")
-                .font(.ui(22, weight: .semibold)).foregroundStyle(Palette.text)
+                .font(.display(24)).foregroundStyle(Palette.text)
                 .padding(.top, Grid.s)
                 .accessibilityAddTraits(.isHeader)
             Text("Ask a question.").font(.ui(15)).foregroundStyle(Palette.muted)
@@ -118,7 +126,7 @@ struct ChatView: View {
                             Text(q).font(.ui(15)).foregroundStyle(Palette.text).multilineTextAlignment(.leading)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 14).padding(.vertical, 12)
-                                .box(edge: Palette.line, radius: Grid.control)
+                                .box(edge: Palette.line, radius: Grid.radius)
                         }
                         .buttonStyle(.plain)
                     }
@@ -211,7 +219,7 @@ struct Composer: View {
         }
         // A sheet of its own: the field's strong edge, a soft shadow, a control's corner.
         .padding(12)
-        .box(edge: Palette.lineStrong, radius: Grid.control)
+        .box(edge: Palette.lineStrong, radius: Grid.radius)
         .padding(.horizontal, Grid.m)
         .padding(.top, Grid.s)
         .padding(.bottom, 12)
@@ -312,12 +320,12 @@ struct Composer: View {
     private func chip(_ text: String, icon: String, on: Bool = false) -> some View {
         HStack(spacing: 4) {
             Image(systemName: icon).font(.ui(12))
-            Text(text).font(.ui(13, weight: .medium)).lineLimit(1)
+            Text(text).font(.caps(13)).lineLimit(1)
         }
         .foregroundStyle(on ? Palette.accentInk : Palette.text)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Capsule().fill(on ? Palette.accentTint : Palette.surface2))
+        .background(RoundedRectangle(cornerRadius: Grid.control).fill(on ? Palette.accentTint : Palette.surface2))
     }
 
     private var canSubmit: Bool {
@@ -483,7 +491,7 @@ struct SystemPromptSheet: View {
                             .font(.ui(15))
                             .frame(minHeight: 140)
                             .padding(Grid.s / 2)
-                            .overlay(RoundedRectangle(cornerRadius: Grid.radius).stroke(Palette.muted.opacity(0.4)))
+                            .overlay(RoundedRectangle(cornerRadius: Grid.small).stroke(Palette.muted.opacity(0.4)))
                             .disabled(saving)
                             .accessibilityLabel("System prompt")
                         if !error.isEmpty { Text(error).font(.ui(13)).foregroundStyle(Palette.warn) }
@@ -582,5 +590,60 @@ struct EditMessageSheet: View {
             .shellBar()
         }
         .onAppear { text = item.text }
+    }
+}
+
+/// Where the answer will be, before its first word: the logo breathing, a few words on the stage,
+/// and while the prompt is read a thin bar that fills with the engine's own count ([Prefill]). No
+/// figure: what a person needs on a long read is to see it move (the web UI's `Waiting`).
+private struct WaitingRow: View {
+    let prefill: Prefill?
+    @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var chat: ChatModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var readingSince: Date?
+
+    var body: some View {
+        let reading = prefill?.reading ?? false
+        HStack(spacing: Grid.m) {
+            // Opacity 1 to 0.45 and back, 1.4 s each way: the web's breathing mark.
+            TimelineView(.animation(paused: reduceMotion)) { tl in
+                let phase = tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.8) / 2.8
+                Logo(size: 28).opacity(reduceMotion ? 1 : 1 - 0.55 * (0.5 - 0.5 * cos(2 * .pi * phase)))
+            }
+            .frame(width: 28, height: 28)
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                TimelineView(.periodic(from: .now, by: 1)) { tl in
+                    Text(words(reading: reading, now: tl.date)).font(.ui(14)).foregroundStyle(Palette.muted)
+                }
+                if let p = prefill, p.worthABar {
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Palette.line)
+                            Capsule().fill(Palette.seal).frame(width: g.size.width * p.share)
+                        }
+                    }
+                    .frame(height: 3)
+                    .animation(.easeOut(duration: 0.6), value: p.share)
+                    .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: 240, alignment: .leading)
+        }
+        .onAppear { readingSince = reading ? Date() : nil }
+        .onChange(of: reading) { now in readingSince = now ? Date() : nil }
+    }
+
+    /// One order on every UI: a model still loading, the message on its way, the prompt read, then
+    /// the wait for the first word.
+    private func words(reading: Bool, now: Date) -> String {
+        if engine.loading { return "Loading the model…" }
+        if chat.sending { return "Sending…" }
+        guard reading else { return "Thinking…" }
+        if let since = readingSince, now.timeIntervalSince(since) > Prefill.longReadSeconds {
+            return "Still reading: a long message takes a while…"
+        }
+        return "Reading your message…"
     }
 }

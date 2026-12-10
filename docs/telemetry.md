@@ -187,11 +187,12 @@ measured routing perturbation: 100% minus it is the fraction of routed slots tha
 expert the router did not choose. See [route-ahead.md](route-ahead.md). The CSV preamble records
 the flag (`route_ahead=`).
 
-With `--mtp` or `--ngram` a summary line is added, prefixed with the source that drafted:
+With `--mtp`, `--ngram` or `--drafter` a summary line is added, prefixed with the source that drafted:
 
 ```
-mtp:   <accepted>/<drafted> drafts accepted (<pct>%), <t> tokens per verify decode (<d> decodes for <n> tokens)
-ngram: <accepted>/<drafted> drafts accepted (<pct>%), <t> tokens per verify decode (<d> decodes for <n> tokens)
+mtp:     <accepted>/<drafted> drafts accepted (<pct>%), <t> tokens per verify decode (<d> decodes for <n> tokens)
+ngram:   <accepted>/<drafted> drafts accepted (<pct>%), <t> tokens per verify decode (<d> decodes for <n> tokens)
+drafter: <accepted>/<drafted> drafts accepted (<pct>%), <t> tokens per verify decode (<d> decodes for <n> tokens)
 ```
 
 Acceptance is what decides whether speculation can pay at all — for `--mtp` it is a property of the
@@ -275,8 +276,9 @@ prints just the summary lines.
   route_ahead=<n> predict_prefetch=<0|1> predict_log=<0|1> predict_spec_max=<n> prefetch_sync=<0|1>
   dense_weights=<mmap|warm|anon|pinned> drop_cold_frac=<f> drop_renorm=<0|1> drop_prefill=<0|1>
   substitute_lambda=<f>
-# temp=<f> top_k=<n> top_p=<f> seed=<u> compute_trace_layers=<n> spec=<off|mtp|ngram>
-  spec_draft_max=<n> mtp_p_min=<f> ngram_min_match=<n>
+# temp=<f> top_k=<n> top_p=<f> seed=<u> compute_trace_layers=<n> spec=<off|mtp|ngram|drafter>
+  spec_draft_max=<n> mtp_p_min=<f> ngram_min_match=<n> repeat_penalty=<f> frequency_penalty=<f>
+  presence_penalty=<f> repeat_last_n=<n>
 ```
 
 Rows without this are not evidence: two files answer "which is faster" only if something says what
@@ -601,14 +603,22 @@ machine and engine:
 bmoe-measured-knobs 1
 hardware=<16 hex> engine=<version> threads=<n> threads_tried=<incumbent,candidates> threads_gain=<f>
   overlap=<-1|0|1> overlap_incumbent=<-1|0|1> overlap_gain=<f> rounds=<n>
-  device_cache_tps=<f> no_device_cache_tps=<f> width_narrow=<n> wide_decode_tps=<f>
-  narrow_decode_tps=<f> wide_prefill_tps=<f> narrow_prefill_tps=<f> usage_gen_tokens=<f>
+  [<side>_tps=<f> ...] width_narrow=<n> usage_gen_tokens=<f>
   usage_long_prompt_tokens=<f> usage_requests=<n> ... [unviable=<side:n,...>]
+  [shared_device_unviable_free_mib=<n>]
   [prefill=<device>:<kept|refused|unconfirmed[-n]>[,...]]
   [device_answer=<device>:<confirmed|differs>[,...]]  (one line)
 ```
 
-`threads=0` and `overlap=-1` mean not measured, and so does a rate of 0. `prefill=` is what came of
+`threads=0` and `overlap=-1` mean not measured, and so does a rate of 0 or a missing one. The rates
+of the decisions fixed at load are written only once measured, each side's decode rate and, where the
+decision weighs a prompt, its prompt rate: `device_cache_tps`, `no_device_cache_tps` and their
+`*_prompt_tps`; `wide_decode_tps`, `narrow_decode_tps`, `wide_prefill_tps`, `narrow_prefill_tps`;
+`shared_device_tps`, `no_shared_device_tps` and their `*_prompt_tps`; `staging_tps`, `no_staging_tps`;
+`spec_tps`, `no_spec_tps`, `drafter_tps` and their `*_prompt_tps`. The device tier's and the draft's
+prompt rates keep the prompt length they were measured at beside them (`*_prompt_at`, the
+token-weighted mean of that load's prompts), written with the rate. Until 0.51.1 the device tier's and the width's decode rates
+were written as `0.000` when unmeasured, which reads the same. `prefill=` is what came of
 each prefill device a load armed for this model, one word per device ([measured-planning.md](measured-planning.md#a-prefill-device-that-did-not-hold-up-for-a-model)). The two rates are the device
 tier's sides, each timed by a load that serves it (`--trial-device-cache`), with these lines:
 
@@ -628,10 +638,18 @@ bmoe: knob trial: <f> tok/s with the graph <...> (<n> tokens wide), the median o
 ```
 
 `unviable` counts the failed opens of each side: a load whose side would not open and that opened the
-plan's other side instead (`device_cache`, `no_device_cache`, `wide`, `narrow`; the width's at
-`width_narrow`), as `side:n`, written only when there is one. After one failure the plan may name the
+plan's other side instead (`device_cache`, `no_device_cache`, `wide`, `narrow`, `shared_device`,
+`no_shared_device`, `spec`, `no_spec`, `drafter`; the width's at `width_narrow`; the experts' copy keeps
+none, since a copy that cannot be made leaves the load on the file's mapping), as `side:n`, written only when there is one. After one failure the plan may name the
 side once more; from two on it is the losing side in every plan. A rate measured since clears it. A name the reader does
-not know, or a part it cannot read, is skipped.
+not know, or a part it cannot read, is skipped. `shared_device_unviable_free_mib` is the memory, in MiB,
+the device reported free when the whole model failed to open on it, written beside that failure: the
+plan names the device again once it reports more than that by `PlannerPolicy::shared_device_regrowth`. The load that
+failed says so with this warning:
+
+```
+bmoe: the model could not be opened on <device> (<error>, <n> MiB free there); the plan's other configuration is opened instead
+```
 
 `device_answer=` is whether this model's answers on a device matched the cores', one word per device
 compared, written only when there is one: the load a plan moved the whole model onto a device with
@@ -662,15 +680,18 @@ extends to them naturally.
 Requests (stdin):
 
 ```
-{"cmd":"generate","id":<int>,"prompt":"<string>","n_predict":<int>,"think":<bool>,"clear_kv":<bool>}
+{"cmd":"generate","id":<int>,"prompt":"<string>","n_predict":<int>,"think":<bool>,"clear_kv":<bool>,
+ "reasoning_effort":"<string>","reasoning_budget":<int>}
 {"cmd":"decide","id":<int>,"prefix":"<string>","suffix":"<string>","choices":["<string>",...],
  "reuse_prefix":<bool>}   # needs --decide; always rendered with reasoning off; see decide.md
 {"cmd":"cancel"}          # interrupt the in-flight generation; the session stays loaded
 {"cmd":"close"}           # end the session (EOF on stdin does the same)
 ```
 
-`prompt` is JSON-escaped (newlines as `\n`); `n_predict`/`think`/`clear_kv` are optional and
-default to the process's flags / `true`. `clear_kv:true` starts a **new chat** (drops the KV and
+`prompt` is JSON-escaped (newlines as `\n`); `n_predict`/`think`/`clear_kv`/`reasoning_effort`/
+`reasoning_budget` are optional and default to the process's flags / `true`. `reasoning_effort` is
+passed to the chat template as `reasoning_effort` and, unless the line also carries `think`, decides
+it (`none`/`off` off, any other level on); `reasoning_budget` is `--reasoning-budget` for this turn. `clear_kv:true` starts a **new chat** (drops the KV and
 the engine-held conversation); `clear_kv:false` **continues** the conversation — send only the new
 user message, the engine re-renders the whole history and reuses the KV prefix (see
 [session.md](session.md)). `cancel` may arrive at any time, including mid-generation.

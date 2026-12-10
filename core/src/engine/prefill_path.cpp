@@ -5,10 +5,10 @@
 
 #include "../moe/router_hook.h"
 #include "../moe/tensor_names.h"
+#include "../plan/open_device.h"
 
 #include <cstdio>
 #include <cstring>
-#include <exception>
 
 namespace bmoe::detail {
 
@@ -24,18 +24,11 @@ llama_token filler_token(const llama_vocab * vocab) {
 
 ggml_backend_dev_t PrefillPath::find_device(const std::string & name, std::string & err) {
     if (ggml_backend_dev_t dev = ggml_backend_dev_by_name(name.c_str())) {
-        // A registered device can still fail to open: Hexagon registers on any phone with the fastrpc
-        // driver, and only opening a session finds a DSP its kernels were not built for. Open it here,
-        // before the load, where a failure can still leave the run on the CPU; the backend keeps the
-        // session it opened, so the context's own init reuses it.
-        std::string what = "no backend";
-        ggml_backend_t probe = nullptr;
-        try {
-            probe = ggml_backend_dev_init(dev, nullptr);
-        } catch (const std::exception & e) {
-            what = e.what();
-        }
-        if (probe) {
+        // Open it here, before the load, where a device that will not open (detail::open_device) can
+        // still leave the run on the CPU; the backend keeps the session it opened, so the context's
+        // own init reuses it.
+        std::string what;
+        if (ggml_backend_t probe = open_device(dev, &what)) {
             ggml_backend_free(probe);
             return dev;
         }
@@ -121,6 +114,7 @@ bool PrefillPath::open(llama_context * ctx,
     // paced at each layer's last node — which the capture must have found for every layer, or the
     // pacing has nowhere to wait and the copy stays resident.
     std::vector<std::vector<ggml_tensor *>> dense_per_layer;
+    // dt:open.prefill.layer-weights
     if (moe.enabled && hook.learned_layer_ends()) {
         dense_per_layer.resize((size_t) n_layer_streamed);
         for (ggml_tensor * t : layer_weights) {

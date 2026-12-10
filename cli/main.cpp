@@ -259,6 +259,8 @@ struct SessionCmd {
     int id = 0;
     int n_predict = 128;
     bool think = true;
+    std::string reasoning_effort;
+    int reasoning_budget = RunConfig::reasoning_budget_unlimited;
     bool clear_kv = true;
     // decide only (bmoe/decide.h)
     std::string prefix, suffix;
@@ -398,7 +400,12 @@ static int run_session_loop(const RunConfig & cfg,
                 json_get_string(line, "prompt", c.prompt);
                 c.id = json_get_int(line, "id", 0);
                 c.n_predict = json_get_int(line, "n_predict", cfg.n_predict);
-                c.think = json_get_bool(line, "think", cfg.think);
+                // A line's own effort decides its thinking unless the line also says think; absent,
+                // the process's flags, resolved by the same rule.
+                c.reasoning_effort = cfg.reasoning_effort;
+                json_get_string(line, "reasoning_effort", c.reasoning_effort);
+                c.think = json_get_bool(line, "think", think_with_effort(cfg.think, c.reasoning_effort));
+                c.reasoning_budget = json_get_int(line, "reasoning_budget", cfg.reasoning_budget);
                 c.clear_kv = json_get_bool(line, "clear_kv", true);
             } else if (cmd == "decide") {
                 c.kind = SessionCmd::kDecide;
@@ -454,6 +461,8 @@ static int run_session_loop(const RunConfig & cfg,
         req.prompt = cmd.prompt;
         req.n_predict = cmd.n_predict;
         req.think = cmd.think;
+        req.reasoning_effort = cmd.reasoning_effort;
+        req.reasoning_budget = cmd.reasoning_budget;
         req.clear_kv = cmd.clear_kv;
         req.render_text = true; // the line protocol carries the parsed answer on every token
 
@@ -468,6 +477,7 @@ static int run_session_loop(const RunConfig & cfg,
                         recoverable ? "false" : "true", run_error_name(r.error_kind),
                         json_escape(flags_named(r.error)).c_str());
             std::fflush(stdout);
+            // dt:cli.session.error
             if (!recoverable) {
                 rc = 1;
                 break;
@@ -500,6 +510,7 @@ static int run_session_loop(const RunConfig & cfg,
         std::fflush(stdout);
         // The record grows over the first turns and then stops; it is written each time it grew, so a
         // session ended any way at all has kept what it recorded.
+        // dt:cli.session.keep
         if (routing.kept()) {
             const RoutingTrace rec = session->routing_record();
             if (rec.decode_tokens > routing_kept) {
@@ -712,11 +723,13 @@ static void print_predict_report(const RunSummary & s) {
     std::printf("moe-predict: scored — stale-gate %lld routings/%lld slots, prev-token %lld/%lld, control %lld/%lld;"
                 " %lld routings the stale-gate could not rank\n",
                 st.rows, st.slots, pv.rows, pv.slots, sf.rows, sf.slots, s.predict_unscored);
-    // Say it rather than let the reader assume staleness cost what the ranking did.
-    if (sf.rows > 0 && sf.hit_frac() < 0.999)
-        std::printf("moe-predict: the control is below 100%%, so this model's expert selection is not raw-logit\n"
-                    "             ranking (an added selection bias, or group-limited routing). The stale-gate\n"
-                    "             figure understates the method by about the control's own gap.\n");
+    // Say it rather than let the reader assume staleness cost what the ranking did. The bound is the
+    // byte-identity gate's (G9b): the probe sums in scalar float where ggml does not, so a top-k that
+    // straddles a near-tie may order two experts differently, and that is not a ranking it lacks.
+    if (sf.rows > 0 && sf.hit_frac() < 0.99)
+        std::printf("moe-predict: the control is below 99%%, so this model's expert selection is not the one\n"
+                    "             the probe reproduces (group-limited routing, or a gating function it does not\n"
+                    "             read). The stale-gate figure understates the method by about the control's gap.\n");
 
     const size_t n = s.predict_stale_by_layer.size();
     if (n == 0) return;
@@ -888,6 +901,7 @@ int main(int argc, char ** argv) {
             seen.insert(r.param->key);
             // Two switches that are alternatives for one parameter are a contradiction rather than a
             // precedence question — say so instead of silently honouring the last one.
+            // dt:cli.switch-exclusive
             if (r.via_switch && r.param->exclusive_switches) {
                 auto it = switch_used.find(r.param->key);
                 if (it != switch_used.end() && it->second != r.via_switch->flag) {
@@ -927,6 +941,7 @@ int main(int argc, char ** argv) {
     };
     for (const EnvOverride & e : kEnvOverrides) {
         const char * v = std::getenv(e.var);
+        // dt:cli.env
         if (seen.count(e.key) || !v || !*v) continue;
         if (e.front_end) {
             *e.front_end = std::atoi(v) != 0; // the reading these switches always had: non-zero is on
@@ -943,6 +958,7 @@ int main(int argc, char ** argv) {
     // "no cache". With streaming on, a budget of 0 re-reads every routed expert from flash every
     // token, which is never what someone who just typed --moe-stream wanted (#186). An explicit
     // --cache-mb or BMOE_CACHE_MB still wins, including an explicit 0.
+    // dt:cli.cache-auto
     if (cfg.moe.enabled && !cfg.moe.cache_auto && !seen.count("cache-mb") && std::getenv("BMOE_CACHE_MB") == nullptr)
         cfg.moe.cache_auto = true;
 
@@ -963,7 +979,7 @@ int main(int argc, char ** argv) {
     if (!probe_device.empty()) {
         std::string line;
         if (!probe_device_child(cfg.model_path.c_str(), probe_device, line)) {
-            std::fprintf(stderr, "bmoe: no such device to probe: %s\n", probe_device.c_str());
+            std::fprintf(stderr, "bmoe: device not found or would not open: %s\n", probe_device.c_str());
             return 3;
         }
         std::printf("%s\n", line.c_str());
@@ -974,6 +990,7 @@ int main(int argc, char ** argv) {
     // Kept where every front-end keeps it unless --routing-dir names another folder ("" keeps nothing).
     RunRecords routing(routing_dir_set ? routing_dir : frontend::records_dir(frontend::default_data_dir()),
                        cfg.model_path);
+    // dt:cli.auto
     if (auto_plan && !cfg.model_path.empty()) {
         PlanRequest req;
         req.pinned.assign(seen.begin(), seen.end());
@@ -986,6 +1003,7 @@ int main(int argc, char ** argv) {
         AutoPlanOptions opt;
         opt.probe_io = probe_io;
         opt.probe_mem = probe_mem;
+        // dt:cli.auto.isolated
         if (isolated_probes) {
             const std::string model = cfg.model_path;
             opt.isolated_probe_args = [model](const std::string & dev) {
@@ -995,6 +1013,7 @@ int main(int argc, char ** argv) {
         // The routing this model recorded on an earlier run, when one was kept: the cache is then
         // priced on its hit curve rather than the linear credit.
         RoutingTrace kept;
+        // dt:cli.auto.records
         if (routing.load(kept)) opt.routing = &kept;
         // And what an earlier load measured about the lossless knobs; with a place to keep the
         // verdict, the first answer measures what is not measured yet (docs/measured-planning.md).
@@ -1010,6 +1029,7 @@ int main(int argc, char ** argv) {
         // A prefill device this run arms is marked unconfirmed for this model before the session opens;
         // what the session makes of it replaces the word (MeasuredKnobs::prefill_verdict), and a run
         // that never gets that far leaves it, so the next plan does not arm the device again.
+        // dt:cli.auto.prefill-unconfirmed
         if (!plan_only && !cfg.prefill.device.empty()) {
             MeasuredKnobs here;
             if (const MeasuredKnobs * k = find_measured_knobs(knobs_kept, routing.hardware, version())) here = *k;
@@ -1074,10 +1094,17 @@ int main(int argc, char ** argv) {
                     std::snprintf(layer, sizeof(layer),
                                   "; this model's layer: experts %.1f, dense %.1f GiB/s; crossing %.0f us",
                                   d.expert_gibs, d.dense_gibs, 1e6 * d.split_seconds);
+                // Memory of its own besides the host's, which the host's figures above leave out.
+                char own[96] = "";
+                if (d.private_memory_total > 0)
+                    std::snprintf(own, sizeof(own),
+                                  "; %llu MiB of its own the host does not count (%llu usable in whole buffers)",
+                                  (unsigned long long) (d.private_memory_total >> 20),
+                                  (unsigned long long) (d.private_memory_free >> 20));
                 std::fprintf(stderr,
-                             "plan: device %s%s: one token %.0f GiB/s (%s), %u tokens wide %.0f GiB/s (%s)%s%s\n",
+                             "plan: device %s%s: one token %.0f GiB/s (%s), %u tokens wide %.0f GiB/s (%s)%s%s%s\n",
                              d.name.c_str(), d.is_cpu ? " (host)" : "", d.memory_bandwidth_gibs, verdict(d.identity_ok),
-                             hw.wide_batch, d.wide_matmul_gibs, verdict(d.wide_identity_ok), layer,
+                             hw.wide_batch, d.wide_matmul_gibs, verdict(d.wide_identity_ok), layer, own,
                              d.probed_out_of_process ? ", probed in a process of its own" : "");
             }
             if (mp.ok) {
@@ -1103,6 +1130,7 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "plan: reproduce with\n  bmoe-cli -m %s %s\n", cfg.model_path.c_str(),
                          plan.to_flags().c_str());
         }
+        // dt:cli.auto.plan-only
         if (plan_only) return 0;
     }
 
@@ -1182,12 +1210,14 @@ int main(int argc, char ** argv) {
     // Interactive session: one persistent process serves many prompts over stdin, keeping the
     // model loaded and the expert cache warm between them. Prompts arrive as JSON requests, not
     // via -p. This is a superset of --progress output (BMOE_* lines), so it never streams inline.
+    // dt:cli.dispatch.session
     if (session_mode)
         return run_session_loop(cfg, sink.get(), route_trace.get(), compute_trace.get(), io_trace.get(), routing);
 
     // Perplexity mode: score a fixed text instead of generating one. It opens the same session
     // with the same flags, so a lossy setting is priced under exactly the configuration it ships
     // with — and every cell scores the same tokens, which is the whole point.
+    // dt:cli.dispatch.ppl
     if (!ppl_path.empty() || !ppl_list.empty()) {
         std::vector<std::string> paths;
         if (!ppl_path.empty()) paths.push_back(ppl_path);
@@ -1324,7 +1354,7 @@ int main(int argc, char ** argv) {
     // Acceptance is the number that decides whether speculation can pay at all; tokens-per-decode is
     // what it actually bought, and it is what tok/s above is a function of.
     if (s.mtp_decodes > 0 && cfg.spec.enabled()) {
-        const char * src = cfg.spec.is_mtp() ? "mtp" : "ngram";
+        const char * src = cfg.spec.source_name();
         std::printf("%s: %lld/%lld drafts accepted (%.1f%%), %.2f tokens per verify decode "
                     "(%lld decodes for %d tokens)\n",
                     src, s.mtp_accepted, s.mtp_drafted,
@@ -1372,10 +1402,19 @@ int main(int argc, char ** argv) {
             if (cfg.moe.cache_auto)
                 std::snprintf(cache, sizeof(cache), "cache auto");
             else if (cfg.moe.cache_mb > 0)
-                std::snprintf(cache, sizeof(cache), "cache %d MiB", cfg.moe.cache_mb);
+                // The budget the run ended with, which a cache fitted at open or braked is under the plan's.
+                std::snprintf(cache, sizeof(cache), "cache %d MiB",
+                              s.cache_budget_mib > 0 ? (int) s.cache_budget_mib : cfg.moe.cache_mb);
             else
                 std::snprintf(cache, sizeof(cache), "cache off");
             std::printf("mode: expert streaming, %s, dense %s%s\n", cache, dense, cfg.moe.overlap ? ", overlap" : "");
+        } else if (cfg.moe.device_cache_mb > 0 && s.n_expert > 1) {
+            // The experts computed on a device from its cache, the misses read from the file into it or
+            // uploaded: this engine's device tier, not a baseline. Where the device did not keep the model
+            // the session served its fallback instead, which the log above says.
+            std::printf("mode: experts on the device from a %d MiB cache%s%s, dense %s\n", cfg.moe.device_cache_mb,
+                        cfg.moe.device_cache_fill_lanes > 0 ? ", filled in place from the file" : "",
+                        cfg.moe.device_cache_read_ahead > 0 ? ", read ahead" : "", dense);
         } else if (s.n_expert > 1) {
             std::printf("mode: mmap. Expert streaming is OFF on a MoE model (%s, %d experts), so this run is a "
                         "baseline, not this engine: add --moe-stream --overlap to stream the routed "

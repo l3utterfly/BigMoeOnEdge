@@ -85,6 +85,11 @@ struct SessionConfig {
     // RunConfig::fallback; empty, the same configuration on the cores.
     std::shared_ptr<const SessionConfig> fallback;
     bool llama_debug_log = false; // See RunConfig::llama_debug_log.
+    // Optional caller-owned stop flag, as GenerateRequest::stop. A load that sees it raised aborts
+    // the open and fails with "the load was stopped" instead of reading the model through; a
+    // front-end raises it when a person cancels or unloads while a large model is still opening.
+    // Not owned: it must outlive open().
+    const std::atomic<bool> * stop = nullptr;
     // Optional native embedding configuration, defined separately in llama_session.h.
     std::shared_ptr<const LlamaSessionConfig> native;
 };
@@ -126,16 +131,16 @@ struct PrefillProgress {
 // One request's own sampling, over the session's (SamplingConfig): a field left unset keeps the
 // session's value. A request that sets nothing here samples as the session does. temp <= 0 is greedy.
 // The penalties and the bias are applied before the cutoffs, as llama.cpp's sampler chain applies
-// them; a bias of -INFINITY forbids a token. With speculation armed (SpecConfig) the session decodes
-// greedily, since a draft is accepted by the target's argmax, and a request's sampling is not applied.
+// them; a bias of -INFINITY forbids a token. With speculation armed (SpecConfig) it applies as well: a
+// draft is checked against a draw from this chain.
 struct RequestSampling {
     std::optional<float> temp, top_p, min_p;
     std::optional<int> top_k;
     std::optional<uint32_t> seed;
-    float repeat_penalty = 1.0f;    // 1: off
-    float frequency_penalty = 0.0f; // 0: off
-    float presence_penalty = 0.0f;  // 0: off
-    int penalty_last_n = 64;        // how many recent tokens the penalties look back over (-1: the context)
+    std::optional<float> repeat_penalty;    // 1: off
+    std::optional<float> frequency_penalty; // 0: off
+    std::optional<float> presence_penalty;  // 0: off
+    std::optional<int> penalty_last_n;      // how many recent tokens the penalties look back over (-1: the context)
     std::vector<std::pair<int32_t, float>> logit_bias;
 };
 
@@ -195,6 +200,26 @@ struct GenerateRequest {
     // Report the top n_probs candidates and the chosen token's log-probability on every token
     // (TokenMetrics::top_logprobs). 0: none.
     int n_probs = 0;
+    // Feed `prompt` as written, with no chat template, on a session opened with chat turns: a plain
+    // text completion (llama-server's /completion, OpenAI's /v1/completions). The turn neither reads
+    // nor keeps the engine-held conversation, and the context's record of a conversation does not
+    // describe it, so it needs clear_kv: the next chat turn then prefills from an empty context.
+    // Exclusive of `messages`, `tools`, `json_schema` and `grammar`, which all speak through the template.
+    bool raw = false;
+    // Whether the model may call more than one of `tools` in this turn (OpenAI's parallel_tool_calls).
+    // Unset: what the chat template supports, as llama-server decides it. It shapes the tool grammar
+    // and the parser, not the rendered prompt.
+    std::optional<bool> parallel_tool_calls{};
+    // Passed to the chat template as `reasoning_effort` (RunConfig::reasoning_effort); empty passes
+    // nothing. `think` stays the switch: a level is passed only to a turn that thinks, and a value
+    // that means off (reasoning_effort_off) only to one that does not, and then only when the
+    // template lists it among its own levels, as llama-server does. A value the template is known
+    // to raise on is refused with the levels it takes. A front-end resolves `think` from the value
+    // with think_with_effort.
+    std::string reasoning_effort{};
+    // Most tokens the reasoning span may take before the engine closes it with the template's own
+    // close (RunConfig::reasoning_budget). -1: no limit; 0: closed as soon as it opens.
+    int reasoning_budget = RunConfig::reasoning_budget_unlimited;
 
     // Optional embedding hooks. Sampling receives the logits row; it must also accept
     // its chosen token. Custom sampling cannot be combined with speculative decoding.

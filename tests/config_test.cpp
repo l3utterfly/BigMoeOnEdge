@@ -152,6 +152,34 @@ int main() {
         expect_fail("trial shared device out of range", t);
     }
     {
+        // The draft head's side: one decision a load, side 1 drafting from the model's head, side 0 not.
+        RunConfig t = ok_base();
+        t.trial.spec_side = 0;
+        expect_ok("trial spec, without a draft", t);
+        t.trial.spec_side = 1;
+        expect_fail("trial spec 1 with no draft armed", t);
+        t.spec.source = DraftSource::mtp;
+        expect_ok("trial spec 1, the head drafting", t);
+        RunConfig zero = t;
+        zero.trial.spec_side = 0;
+        expect_fail("trial spec 0 with a draft armed", zero);
+        RunConfig two = t;
+        two.trial.width_side = 1;
+        two.trial.width_narrow = 512;
+        expect_fail("trial spec beside the width's", two);
+        t.trial.spec_side = 2;
+        expect_fail("trial spec 2 with the head armed, not a draft model", t);
+        RunConfig dm = ok_base();
+        dm.spec.source = DraftSource::drafter;
+        dm.spec.drafter_file = "drafter.gguf";
+        dm.trial.spec_side = 2;
+        expect_ok("trial spec 2, a draft model drafting", dm);
+        dm.trial.spec_side = 1;
+        expect_fail("trial spec 1 with a draft model armed, not the head", dm);
+        t.trial.spec_side = 3;
+        expect_fail("trial spec out of range", t);
+    }
+    {
         // The answer check: a model held whole in memory, with layers on a device to compare.
         RunConfig t = ok_base();
         t.trial.answer_device = "accel";
@@ -172,11 +200,16 @@ int main() {
         RunConfig unnamed = ok_base();
         unnamed.trial.answer_prompt_per_token = 1.0f;
         expect_fail("trial answer mix with no device to compare", unnamed);
-        // The plan's other part (RunConfig::fallback): what the load reopens with where the device
-        // does not keep the model. A configuration of its own, of the same model, with none behind it.
+        // The plan's other part (RunConfig::fallback): what the load opens where the model cannot serve
+        // from the device it was placed on. A configuration of its own, of the same model, with none
+        // behind it.
         RunConfig two = t;
         two.fallback = std::make_shared<const RunConfig>(ok_moe());
         expect_ok("a fallback configuration behind a device whose answers are compared", two);
+        RunConfig confirmed = t;
+        confirmed.trial.answer_device.clear();
+        confirmed.fallback = std::make_shared<const RunConfig>(held_on_cores(confirmed));
+        expect_ok("the cores behind a device whose answers were confirmed before", confirmed);
         RunConfig no_device = ok_base();
         no_device.fallback = std::make_shared<const RunConfig>(ok_moe());
         expect_fail("a fallback configuration with no device to fall back from", no_device);
@@ -192,9 +225,13 @@ int main() {
         invalid.n_ctx = 0;
         two.fallback = std::make_shared<const RunConfig>(invalid);
         expect_fail("a fallback configuration that is not valid by itself", two);
+        // A device expert cache is compared as the device computes with it (the check runs once it is armed).
         RunConfig cached = t;
         cached.moe.device_cache_mb = 2048;
-        expect_fail("trial device answer beside a device expert cache", cached);
+        expect_ok("trial device answer beside a device expert cache", cached);
+        RunConfig staged = cached;
+        staged.moe.expert_host_buffer = "accel";
+        expect_fail("trial device answer beside a staged host copy of the experts", staged);
         RunConfig streamed = ok_moe();
         streamed.n_gpu_layers = 49;
         streamed.trial.answer_device = "accel";
@@ -312,6 +349,34 @@ int main() {
         c.sampling.top_k = -3;
         expect_ok("out-of-range sampling knobs are inert under greedy", c);
     }
+    // The penalties act on greedy decoding too, so their ranges hold at any temperature (#715).
+    {
+        RunConfig c = ok_base();
+        c.sampling.presence_penalty = 1.5f;
+        c.sampling.frequency_penalty = -SamplingConfig::penalty_max;
+        c.sampling.repeat_penalty = 1.05f;
+        c.sampling.penalty_last_n = SamplingConfig::penalty_last_n_ctx;
+        expect_ok("penalties under greedy decoding, over the whole context", c);
+        c.sampling.presence_penalty = 2.5f;
+        expect_fail("a presence penalty above 2 is rejected, greedy or not", c);
+        c.sampling.presence_penalty = std::numeric_limits<float>::quiet_NaN();
+        expect_fail("a NaN presence penalty is rejected", c);
+        c.sampling.presence_penalty = 0.0f;
+        c.sampling.frequency_penalty = -2.5f;
+        expect_fail("a frequency penalty below -2 is rejected", c);
+        c.sampling.frequency_penalty = 0.0f;
+        c.sampling.repeat_penalty = 0.0f;
+        expect_fail("a repeat penalty of 0 is rejected (the score is divided by it)", c);
+        c.sampling.repeat_penalty = 0.0005f;
+        expect_fail("a repeat penalty below the floor a request is held to is rejected", c);
+        c.sampling.repeat_penalty = 0.001f;
+        expect_ok("the floor itself is valid, as for a request", c);
+        c.sampling.repeat_penalty = std::numeric_limits<float>::quiet_NaN();
+        expect_fail("a NaN repeat penalty is rejected", c);
+        c.sampling.repeat_penalty = 1.0f;
+        c.sampling.penalty_last_n = -2;
+        expect_fail("a penalty window below -1 is rejected", c);
+    }
 
     // Cache-aware expert dropping. The upper bound is not cosmetic: above the uniform share the
     // threshold can exceed every weight in a routing, and a config that can empty a layer must not
@@ -426,7 +491,7 @@ int main() {
                        1024);
     }
 
-    // Speculation: lossless only under greedy, and the draft width is bounded on both sides.
+    // Speculation: valid under any temperature, and the draft width is bounded on both sides.
     // These rules are shared by every draft source, so they are checked against the MTP one.
     {
         RunConfig c = ok_base();
@@ -453,10 +518,37 @@ int main() {
         expect_fail("a negative confidence floor is rejected", c);
         c.spec.draft_p_min = 0.0f;
         c.sampling.temp = 0.8f;
-        expect_fail("speculation with a sampling chain is rejected", c);
-        // The same temperature is fine once speculation is off: the rejection is about the pair.
+        expect_ok("speculation with a sampling chain is valid (a draft is checked against a draw)", c);
         c.spec.source = DraftSource::none;
         expect_ok("sampling without speculation stays valid", c);
+    }
+
+    // The drafter source: a draft model in a file of its own. The file is the source, so one without
+    // the other is a contradiction, and it shares the head's confidence floor (both draft by weights).
+    {
+        RunConfig c = ok_base();
+        c.spec.source = DraftSource::drafter;
+        expect_fail("the drafter source without its file is rejected", c);
+        c.spec.drafter_file = "drafter.gguf";
+        expect_ok("the drafter source with its file is valid", c);
+        c.spec.draft_p_min = 0.6f;
+        expect_ok("the confidence floor applies to a drafter", c);
+        c.spec.draft_p_min = 1.5f;
+        expect_fail("a confidence floor above 1 is rejected for a drafter", c);
+        c.spec.draft_p_min = 0.0f;
+        c.spec.draft_device = "CUDA0";
+        expect_fail("a draft device for a drafter left on the host is rejected", c);
+        c.spec.drafter_on_devices = true;
+        expect_ok("a draft device for a drafter on the devices", c);
+        c.spec.drafter_on_devices = false;
+        c.spec.draft_device.clear();
+        c.spec.source = DraftSource::mtp;
+        expect_fail("a drafter file with the MTP source is rejected", c);
+        c.spec.source = DraftSource::none;
+        expect_fail("a drafter file with speculation off is rejected", c);
+        c.spec.drafter_file.clear();
+        c.spec.drafter_on_devices = true;
+        expect_fail("drafter placement without the drafter source is rejected", c);
     }
 
     // The n-gram source: the same shared rules, plus its own gate, and no cross-talk with the
@@ -466,8 +558,11 @@ int main() {
         c.spec.source = DraftSource::ngram;
         expect_ok("the n-gram source with its defaults is valid", c);
         c.sampling.temp = 0.8f;
-        expect_fail("the n-gram source with a sampling chain is rejected", c);
+        expect_ok("the n-gram source with a sampling chain is valid", c);
         c.sampling.temp = 0.0f;
+        c.sampling.presence_penalty = 1.5f;
+        expect_ok("speculation with a penalty is valid, at temperature 0 too", c);
+        c.sampling.presence_penalty = 0.0f;
         c.spec.draft_max = SpecConfig::draft_max_limit + 1;
         expect_fail("the draft-width limit applies to the n-gram source too", c);
         c.spec.draft_max = 3;

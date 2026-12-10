@@ -39,7 +39,15 @@ GgufHeaderFacts probe_gguf_header(const char * model_path) {
     h.n_block = info.n_block;
     h.n_nextn = info.n_nextn;
     h.reads_target = info.reads_target;
+    h.n_target_layers = info.n_target_layers;
+    h.target_layer_max = info.target_layer_max;
+    h.n_embd = info.n_embd;
+    h.n_vocab = info.n_vocab;
+    h.vocab_hash = info.vocab_hash;
     h.name = info.name;
+    h.split_no = info.split_no;
+    h.split_count = info.split_count;
+    h.split_tensors = info.split_tensors;
     return h;
 }
 
@@ -60,6 +68,7 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
     m.n_expert = (uint32_t) std::max(0, meta.info.n_expert);
     m.n_expert_used = (uint32_t) std::max(0, meta.info.n_expert_used);
     m.n_embd = (uint32_t) std::max(0, meta.info.n_embd);
+    m.n_vocab = (uint32_t) std::max(0, meta.info.n_vocab);
     m.n_swa = (uint32_t) std::max(0, meta.info.n_swa);
 
     // Which tensors are the routed experts, read off the file's shapes, and the same refusal the
@@ -86,6 +95,8 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
     std::set<int> blocks;                                // every block index the file carries, MTP excluded
     std::set<int> mtp_layers;                            // blocks that carry a multi-token-prediction head
     uint64_t block_bytes[(int) WeightGroup::count] = {}; // each group's bytes that sit in a block
+    uint64_t expert_params = 0;                          // the routed experts' share of n_params
+    uint64_t table_params = 0;                           // the embedding tables', which a token reads a row of
 
     bool saw_output_weight = false;
     bool saw_token_embd = false;
@@ -99,8 +110,17 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
         if (!tensor_names::is_mtp_tensor(kv.first.c_str())) continue;
         m.has_mtp = true;
         const int layer = tensor_names::block_layer(kv.first.c_str());
-        if (layer >= 0) mtp_layers.insert(layer);
+        if (layer >= 0)
+            mtp_layers.insert(layer);
+        else
+            m.mtp_block_bytes += kv.second; // a head tensor outside any block
     }
+    // What drafting with the head loads: its whole block, attention and experts too, not only the
+    // tensors that mark it. Counting the marks alone priced Qwen3.6-35B's head at 8 MiB where llama.cpp
+    // loads ~575 MiB beside the target, and a device expert cache sized on that left a rented 16 GB card
+    // no room for a long prompt's matmul (cuBLAS aborted) on the load the plan armed the head.
+    for (const auto & kv : meta.offsets.size_by_name)
+        if (mtp_layers.count(tensor_names::block_layer(kv.first.c_str()))) m.mtp_block_bytes += kv.second;
 
     for (const auto & kv : meta.offsets.size_by_name) {
         const std::string & name = kv.first;
@@ -114,6 +134,9 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
         if (in_block) blocks.insert(layer);
 
         m.file_bytes += size;
+        const auto el = meta.offsets.elems_by_name.find(name);
+        const uint64_t elems = el != meta.offsets.elems_by_name.end() ? el->second : 0;
+        m.n_params += elems;
 
         if (tensor_names::is_output_head(name)) saw_output_weight = true;
         if (tensor_names::is_token_table(name)) saw_token_embd = true;
@@ -134,6 +157,7 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
         } else if (!in_block && tensor_names::is_embedding_table(name.c_str())) {
             g = WeightGroup::Embedding;
             m.embedding_tensors.push_back(name);
+            table_params += elems;
             // A table whose row count the file does not state cannot be turned into a per-token
             // demand, and guessing one is how a plan claims a saving it cannot collect.
             const auto r = meta.offsets.rows_by_name.find(name);
@@ -156,6 +180,7 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
             if (f != meta.offsets.file_by_name.end()) per_file_expert_bytes[f->second] += size;
             const uint64_t one = size / m.n_expert;
             per_layer_expert_bytes[elayer] += size;
+            expert_params += elems;
             per_layer_one_expert[elayer] += one;
             projections_per_layer[elayer]++;
             const auto t = meta.offsets.type_by_name.find(name);
@@ -198,6 +223,7 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
     // the format says it, so a block's demand is counted `runs` times as an average over all of
     // them: exact for the token's total wherever the blocks are alike, which is every model so far.
     m.n_block = (uint32_t) blocks.size();
+    m.n_mtp_layer = (uint32_t) mtp_layers.size();
     m.n_layer = std::max(m.n_block, engine_layers);
     const auto over_runs = [&m](uint64_t bytes) {
         return m.n_block ? (uint64_t) ((double) bytes * (double) m.n_layer / (double) m.n_block) : bytes;
@@ -221,6 +247,11 @@ ModelProfile probe_model(const char * model_path, uint32_t engine_layers) {
 
     m.dense_bytes = m.file_bytes > m.expert_bytes ? m.file_bytes - m.expert_bytes : 0;
     m.is_moe = m.expert_bytes > 0 && m.n_expert > 0 && m.n_expert_used > 0;
+    // A token computes with every parameter outside the experts and the embedding tables (it reads one
+    // row of those), and with its routed share of the experts.
+    m.n_params_active = m.n_params - expert_params - std::min(table_params, m.n_params - expert_params);
+    if (m.is_moe) m.n_params_active += expert_params / m.n_expert * std::min(m.n_expert_used, m.n_expert);
+    m.expert_params = expert_params;
     m.n_moe_layer = (uint32_t) per_layer_one_expert.size(); // the ones that stream
     for (const auto & kv : per_layer_one_expert)
         m.moe_layers.push_back((uint32_t) kv.first);

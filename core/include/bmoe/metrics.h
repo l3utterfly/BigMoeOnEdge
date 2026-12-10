@@ -7,6 +7,7 @@
 #pragma once
 
 #include "bmoe/chat.h"
+#include "bmoe/config.h"
 #include "bmoe/predict_stats.h"
 
 #include <cstdint>
@@ -277,8 +278,9 @@ struct RunSummary {
 
     // Self-speculation (zero when SpecConfig::source is none). These are the LOOP's counters, not a
     // source's: whichever drafted, `mtp_drafted` counts tokens proposed and `mtp_accepted` how many
-    // the target's argmax confirmed. Their ratio is the acceptance on this prompt, the one number
-    // that decides whether the feature can pay. Tokens per verify decode (n_generated / mtp_decodes)
+    // the target confirmed (its argmax, or a draw under a sampling chain). Their ratio is the
+    // acceptance on this prompt, the one number that decides whether the feature can pay; under
+    // sampling it falls with the temperature. Tokens per verify decode (n_generated / mtp_decodes)
     // is the amortisation actually achieved — it is what tok/s is bought with, and it is always
     // below 1 + draft_max. The keys keep the mtp_ prefix they were published under; renaming them
     // would break every CSV and dashboard already holding measurements.
@@ -401,6 +403,12 @@ struct RunInfo {
     int top_k = 40;
     float top_p = 0.95f;
     uint32_t seed = 0xFFFFFFFFu;
+    // The penalties' defaults (SamplingConfig): they change a greedy answer too, so a penalized greedy
+    // run is not the unpenalized one either.
+    float repeat_penalty = 1.0f;
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    int repeat_last_n = SamplingConfig::penalty_last_n_default;
 
     // Self-speculation, and which source drafted ("off", "mtp", "ngram"). It changes how many tokens
     // a decode confirms, so every per-token row in the file was produced under a different

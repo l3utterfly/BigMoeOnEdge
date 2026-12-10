@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <string>
+#include <system_error>
 
 // System headers MUST be included at global scope, never inside the namespace below:
 // <cstdlib> etc. do `using ::abs;` and would otherwise be pulled into bmoe::pio, where
@@ -68,6 +72,41 @@
 #endif
 
 namespace bmoe::pio {
+
+// Portable on purpose: the map is a directory of small text files, so the reading is testable on any
+// host against a tree of its own, and only Linux points it at the kernel's copy.
+uint64_t firmware_map_bytes(const char * root) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!root || !fs::is_directory(root, ec)) return 0;
+    const auto read_line = [](const fs::path & p) {
+        std::string s;
+        if (FILE * f = std::fopen(p.string().c_str(), "r")) {
+            char b[64] = {};
+            if (std::fgets(b, sizeof(b), f)) s = b;
+            std::fclose(f);
+        }
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+            s.pop_back();
+        return s;
+    };
+    uint64_t total = 0;
+    for (const fs::directory_entry & e : fs::directory_iterator(root, ec)) {
+        const std::string type = read_line(e.path() / "type");
+        // Memory, usable or held back by the firmware. The rest of a map (ACPI's own tables, ranges a
+        // device decodes) is not memory a device could have been given.
+        if (type != "System RAM" && type != "Reserved") continue;
+        const std::string a = read_line(e.path() / "start"), b = read_line(e.path() / "end");
+        if (a.empty() || b.empty()) return 0;
+        char * end = nullptr;
+        const unsigned long long lo = std::strtoull(a.c_str(), &end, 16);
+        if (*end) return 0;
+        const unsigned long long hi = std::strtoull(b.c_str(), &end, 16);
+        if (*end || hi < lo) return 0; // a map this does not read is no evidence
+        total += (uint64_t) (hi - lo + 1);
+    }
+    return total;
+}
 
 namespace {
 // What the platform names as this executable can be a link to it: an installer that puts a link on
@@ -258,10 +297,24 @@ uint64_t mem_available_bytes() {
     return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullAvailPhys : 0;
 }
 
+// ullAvailPageFile is what this process can still commit: the commit limit less the system's
+// commit charge, capped by a job object's own limit where one applies.
+uint64_t mem_commit_left_bytes() {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    return ms.ullAvailPageFile > 0 ? (uint64_t) ms.ullAvailPageFile : 1; // 1: at the limit, not unlimited
+}
+
 uint64_t mem_total_bytes() {
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof(ms);
     return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
+}
+
+uint64_t mem_installed_bytes() {
+    ULONGLONG kib = 0;
+    return GetPhysicallyInstalledSystemMemory(&kib) ? (uint64_t) kib * 1024ull : 0;
 }
 
 // No per-process count of HARD faults is published here: PageFaultCount adds the soft ones, which
@@ -598,6 +651,12 @@ uint64_t mem_total_bytes() {
     return 0;
 }
 
+uint64_t mem_installed_bytes() {
+    // The firmware's memory map as the kernel kept it, readable by any process where the platform has
+    // one (x86); absent elsewhere, which answers 0.
+    return firmware_map_bytes("/sys/firmware/memmap");
+}
+
 uint64_t mem_available_bytes() {
 #if defined(__APPLE__)
 #if TARGET_OS_IPHONE
@@ -636,6 +695,35 @@ uint64_t mem_available_bytes() {
     if (pages > 0 && ps > 0) return (uint64_t) pages * (uint64_t) ps;
 #endif
     return 0;
+}
+
+// Linux refuses an allocation at commit time only under strict accounting (vm.overcommit_memory
+// = 2): CommitLimit less Committed_AS then. Elsewhere an allocation is backed as it is touched, and
+// what can be backed is `mem_available_bytes`, so there is no commit limit to report.
+uint64_t mem_commit_left_bytes() {
+#if defined(__linux__)
+    int mode = -1;
+    if (FILE * f = std::fopen("/proc/sys/vm/overcommit_memory", "re")) {
+        if (std::fscanf(f, "%d", &mode) != 1) mode = -1;
+        std::fclose(f);
+    }
+    if (mode != 2) return 0;
+    unsigned long long limit_kb = 0, committed_kb = 0;
+    bool has_limit = false, has_committed = false;
+    if (FILE * f = std::fopen("/proc/meminfo", "re")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "CommitLimit: %llu kB", &limit_kb) == 1) has_limit = true;
+            if (std::sscanf(line, "Committed_AS: %llu kB", &committed_kb) == 1) has_committed = true;
+        }
+        std::fclose(f);
+    }
+    if (!has_limit || !has_committed) return 0;
+    // At the limit the answer is "nothing left", which 0 cannot say: one byte says it.
+    return limit_kb > committed_kb ? (uint64_t) (limit_kb - committed_kb) * 1024ull : 1;
+#else
+    return 0;
+#endif
 }
 
 uint64_t major_faults() {
@@ -1620,28 +1708,5 @@ bool pinned_alloc(size_t, PinnedAlloc *) {
 void pinned_free(PinnedAlloc *) {}
 
 #endif
-
-bool read_through_cache(const char * path,
-                        const std::vector<std::pair<uint64_t, uint64_t>> & ranges,
-                        const std::atomic<bool> * stop) {
-    const fd_t fd = open_read(path, /*direct*/ false);
-    if (!fd_ok(fd)) return false;
-    std::vector<char> buf(read_through_piece);
-    bool ok = true;
-    for (const auto & r : ranges) {
-        for (uint64_t at = r.first, end = r.first + r.second; ok && at < end;) {
-            if (stop && stop->load(std::memory_order_relaxed)) {
-                close_fd(fd);
-                return true;
-            }
-            const size_t n = (size_t) (std::min)(end - at, (uint64_t) buf.size());
-            const long long got = pread_at(fd, buf.data(), n, at);
-            if (got <= 0) ok = false;
-            at += got > 0 ? (uint64_t) got : 0;
-        }
-    }
-    close_fd(fd);
-    return ok;
-}
 
 } // namespace bmoe::pio

@@ -86,7 +86,7 @@ public enum TurnFigures {
         var parts = ["tg \(fixed(s.tokS, 1)) tok/s"]
         let pp = s.promptTokS
         if pp > 0 { parts.append("pp \(fixed(pp, 0)) tok/s") }
-        return parts.joined(separator: " · ")
+        return parts.joined(separator: ", ")
     }
 
     /// The same place while an answer streams: the rate the engine writes at now.
@@ -135,7 +135,7 @@ public enum TurnFigures {
         let shares = timeShares(s)
         if !shares.isEmpty {
             out.append(TurnFigure(id: .time, label: "Where each token's time went",
-                                  value: shares.map(\.text).joined(separator: " · "),
+                                  value: shares.map(\.text).joined(separator: ", "),
                                   hint: "The time it took to write each token, split into what it was spent on. The parts add "
                                       + "up to 100%."))
         }
@@ -185,67 +185,55 @@ public enum TurnFigures {
     }
 }
 
-/// The few plain words beside the logo at the top of the app (docs/design.md, "The seal"): what
-/// the engine and the open conversation are doing, taken from their state, never a figure.
+/// The few plain words beside the logo (docs/design.md, "The seal"): what the engine is doing,
+/// taken from its state, never a figure. Said by an empty conversation's welcome, and by the status
+/// line while the engine is not ready; the web UI's welcome chip and Android's are the same rules.
 public enum StatusWords {
-    /// A share of each token's time spent waiting for the disk above which the line says so.
-    public static let diskShare = 0.3
-
     public struct Input: Sendable {
         public var reachable: Bool
         /// The engine's state, nil before the first one arrives.
         public var engine: EngineState?
-        /// An answer is being written in the open conversation.
-        public var running: Bool
-        /// The live token's wait for the disk and its wall time, in ms.
-        public var flashWaitMs: Double
-        public var wallMs: Double
-        /// The open conversation's last item is an answer, and whether it has words yet.
-        public var lastIsAnswer: Bool
-        public var answerHasText: Bool
-        public var conversationFailed: Bool
-        /// The last finished turn was stopped.
-        public var stopped: Bool
 
-        public init(reachable: Bool, engine: EngineState?, running: Bool = false, flashWaitMs: Double = 0, wallMs: Double = 0,
-                    lastIsAnswer: Bool = false, answerHasText: Bool = false, conversationFailed: Bool = false,
-                    stopped: Bool = false) {
+        public init(reachable: Bool, engine: EngineState?) {
             self.reachable = reachable
             self.engine = engine
-            self.running = running
-            self.flashWaitMs = flashWaitMs
-            self.wallMs = wallMs
-            self.lastIsAnswer = lastIsAnswer
-            self.answerHasText = answerHasText
-            self.conversationFailed = conversationFailed
-            self.stopped = stopped
         }
     }
 
     /// Working: the logo breathes. Alert: the words take the warning's colour.
     public enum Mood: Sendable { case idle, busy, alert, sleep }
 
-    /// The line under the logo on an empty conversation: the same words, but "Ready" is the
-    /// promise that nothing leaves the phone, said once a model can answer.
+    /// A model ready to answer: the promise that nothing leaves the phone.
     public static let greeting = "Private: everything stays on this phone."
 
-    public static func say(_ i: Input, greet: Bool = false) -> (text: String, mood: Mood) {
+    /// A measurement asked for on Machine, which loads nothing after (web `status.measuring.long`).
+    public static let measuringPlan = "Measuring this phone for the plan…"
+    /// Stop on a measurement or a load, and the words while it takes effect (web `status.stop*`).
+    public static let stop = "Stop"
+    public static let stopping = "Stopping…"
+    /// Load the model again after a Stop (web `setup.startAgain`).
+    public static let startAgain = "Load it again"
+
+    /// What a Stop ended: a load (an auto load's measurement included) or a measurement on its own.
+    public enum Stopped: Sendable, Equatable { case load, measure }
+
+    /// What a Stop ended, said like a failed load but not as an error (web `status.stopped.*`).
+    public static func stopped(_ what: Stopped) -> String {
+        switch what {
+        case .load: return "The load was stopped. Load a model again from Models when you want one."
+        case .measure: return "The measurement was stopped. The plan shown is the one held before it."
+        }
+    }
+
+    public static func say(_ i: Input) -> (text: String, mood: Mood) {
         guard i.reachable else { return ("The engine is not running.", .sleep) }
         guard let state = i.engine else { return ("Connecting…", .busy) }
         switch state {
         case .planning: return ("Measuring this phone…", .busy)
         case .loading: return ("Loading the model…", .busy)
         case .error: return ("The model did not load. See Models.", .alert)
-        case .empty, .ready: break
+        case .empty: return ("No model loaded", .sleep)
+        case .ready: return (greeting, .idle)
         }
-        if i.running {
-            if i.wallMs > 0, i.flashWaitMs / i.wallMs > diskShare { return ("Reading part of the model from the disk…", .busy) }
-            return (i.lastIsAnswer && i.answerHasText ? "Writing…" : "Thinking…", .busy)
-        }
-        if state == .empty { return ("No model loaded", .sleep) }
-        if i.conversationFailed { return ("Something went wrong; see the note below", .alert) }
-        if i.stopped, i.lastIsAnswer { return ("Stopped", .idle) }
-        if i.lastIsAnswer { return ("Answered", .idle) }
-        return (greet ? greeting : "Ready", .idle)
     }
 }

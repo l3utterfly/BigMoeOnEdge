@@ -26,6 +26,7 @@
 #include "bmoe/measured_knobs.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -99,6 +100,18 @@ struct HitCurve {
     double hit_share(uint64_t cache_bytes) const;
 };
 
+// What a speculative verify of `width` positions asks of an expert cache, replayed from the model's own
+// routing record (attach_routing): the bytes one verify routes through - per layer the union of the
+// experts its positions picked - and the decode hit share at every cache size, the same curve as the
+// token's own (HitCurve) but over verify steps. A verify reads that union, so where the cache holds a
+// token's experts it can still miss a verify's: on a 16 GB laptop Flash-Next's hit went from 90.6% to
+// 84.9% at 4 positions and 71.4% at 9.
+struct VerifyCurve {
+    uint32_t width = 0;
+    uint64_t bytes_per_step = 0;
+    HitCurve curve;
+};
+
 struct ModelProfile {
     std::string arch; // for the rationale and for the record; never branched on
     bool is_moe = false;
@@ -133,6 +146,7 @@ struct ModelProfile {
     // across a host/device boundary actually carries, so it is the shape the split probe measures
     // a crossing at. Zero when the file does not state it, and the probe then declines.
     uint32_t n_embd = 0;
+    uint32_t n_vocab = 0; // `tokenizer.ggml.tokens`' count: the width of a row of logits
 
     // How many expert tensors a layer has: three where gate/up/down are separate, two where gate
     // and up are fused. Read from which tensors the file actually carries, so a new fusion is a
@@ -143,13 +157,29 @@ struct ModelProfile {
     // Everything below EXCLUDES the multi-token-prediction block. llama.cpp marks its tensors
     // TENSOR_SKIP and does not load them at all unless --mtp asks, experts and dense alike, so
     // counting them overstates what the run holds — measured at ~850 MiB on one model.
-    uint64_t file_bytes = 0;           // the whole model, every shard
+    uint64_t file_bytes = 0; // the whole model, every shard
+    // Its parameters (tensor elements, an MTP block excluded), and those one token computes with: every
+    // one outside the routed experts and the embedding tables (a token reads a row of those)
+    // plus the routed share of the experts. Never read by a rule: they say
+    // how large a model is to a person comparing models, whatever its quantisation did to its bytes.
+    uint64_t n_params = 0;
+    uint64_t n_params_active = 0;
     uint64_t expert_bytes = 0;         // every routed-expert tensor
+    uint64_t expert_params = 0;        // their parameters: with expert_bytes, the bits a weight they are kept at
     uint64_t dense_bytes = 0;          // everything else: embeddings, attention, norms, head
     uint64_t largest_dense_tensor = 0; // the one a residency policy may not be able to hold
-    // The MTP head file's size, where the run names one (SpecConfig::mtp_head): what placing the
-    // head on a device costs that device. 0 where there is no file or it cannot be read.
-    uint64_t mtp_head_bytes = 0;
+    // The draft file's size, where the run names one (SpecConfig::draft_file: the MTP head's file or
+    // a drafter): what placing it on a device costs that device. 0 where there is no file or it
+    // cannot be read.
+    uint64_t draft_file_bytes = 0;
+    // The multi-token-prediction block inside this file, summed over its tensors: excluded from every
+    // figure above because llama.cpp loads it only when a draft asks, and then it is loaded whole,
+    // experts and all, wherever its block is placed. 0 where the file has none.
+    uint64_t mtp_block_bytes = 0;
+    // That block's count, in blocks. llama.cpp numbers them after the engine's layers and counts them
+    // among the slots `n_gpu_layers` fills, between the layers and the output, whether it loads them
+    // or not: a placement that leaves them out of a split places fewer slots than it asks for.
+    uint32_t n_mtp_layer = 0;
     // The multimodal projector's size, where the run names one (RunConfig::mmproj): what llama.cpp's
     // library holds beside the model to read images, whole, on a device the run uses or on the host.
     // Dense, so never streamed. 0 where there is no file or it cannot be read.
@@ -225,11 +255,47 @@ struct ModelProfile {
     // streaming however large it is. No size threshold or architecture name is involved.
     bool tied_output_head = false;
     bool has_mtp = false; // a trained multi-token-prediction block is present
+    // A draft model the front-end paired with this one (a drafter file trained for it: the server from
+    // the headers of the model's folder, the CLI from a --drafter-file typed without --drafter). The
+    // engine never looks for one. The plan's draft rule weighs it beside the model's own head
+    // (planner.cpp, draft_sources) and, where it arms it, names this file as SpecConfig::drafter_file.
+    // Empty `path`: no drafter paired.
+    struct PairedDrafter {
+        std::string path;
+        uint64_t bytes = 0;         // the file's size: what placing its weights on a device costs
+        uint32_t n_block = 0;       // its blocks (`<arch>.block_count`), each holding a KV of its own
+        uint32_t target_layers = 0; // the model's layers whose input it reads (`<arch>.target_layers`)
+    } drafter;
+    // An MTP head in a file of its own that the front-end paired with this model (an --mtp-head typed
+    // without --mtp, or one a server's settings name): a head the file itself lacks, or one the caller
+    // would rather draft with. The plan's draft rule weighs it as the model's head (draft_options) and,
+    // where it arms it, names this file as SpecConfig::mtp_head. Empty `path`: no head file paired.
+    struct PairedHead {
+        std::string path;
+        uint64_t bytes = 0; // the file's size: what placing it on a device costs
+    } mtp_head_file;
+    // What a draft's context takes on a device beyond its weights, where the front-end that opens it
+    // knows better than the plan's derivation (its KV, its compute, the model's layer input a drafter
+    // reads): 0 to have the plan derive it (draft_device_bytes).
+    uint64_t draft_context_bytes = 0;
 
     // This model's own hit-rate curve, from a routing trace it recorded on an earlier run
     // (attach_routing in bmoe/routing.h). Not read from the file: a front-end that kept a trace hands
     // it back, and without one the curve is absent and the plan is what it always was.
     HitCurve hit_curve;
+    // The same record replayed as verifies of the widths the plan may draft at, narrowest first; empty
+    // without a record, and the plan then bounds a verify from the token cycle (draft pricing).
+    std::vector<VerifyCurve> verify_curves;
+    // The experts the same record decoded, the most often first, as (layer << 16) | expert, and the
+    // bytes of the first i + 1 of them: what a device expert cache warmed at load holds, hottest first,
+    // up to its size (hottest_experts, cache warming). Empty without a record.
+    struct HotExperts {
+        std::shared_ptr<const std::vector<uint32_t>> keys;
+        std::vector<uint64_t> cum_bytes;
+        bool empty() const { return !keys || keys->empty(); }
+        // The bytes of the hottest experts a cache of `cache` bytes holds, and how many they are.
+        uint64_t held_bytes(uint64_t cache, size_t * n = nullptr) const;
+    } hottest;
 
     // What an earlier load of this model measured about its lossless knobs on this machine and this
     // engine (bmoe/measured_knobs.h), the record a front-end kept and probe_and_plan matched by

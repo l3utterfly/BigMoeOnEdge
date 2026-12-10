@@ -45,8 +45,10 @@ fails or is cancelled puts the previous conversation back. `GenerateRequest::too
 template and the calls come back in `RunResult::tool_calls`, parsed by llama.cpp's chat layer
 (`core/src/engine/chat_messages.h` is the one adapter between `bmoe/chat.h` and that layer). Once
 a call opens, sampling is held to the grammar the template ships with its tools
-(`detail::ToolGrammar`, `core/src/engine/chat_parse.h`), outside any reasoning span. A finished
-turn the parser reads as nothing comes back as the raw generation.
+(`detail::ToolGrammar`, `core/src/engine/chat_parse.h`), outside any reasoning span. Whether that
+grammar and the parser take more than one call in the turn is `GenerateRequest::parallel_tool_calls`;
+unset, what the template supports, as llama-server decides it. The prompt is the same either way. A
+finished turn the parser reads as nothing comes back as the raw generation.
 
 **KV prefix reuse.** Re-rendering the full history would re-tokenize the entire conversation, but
 most of it is already decoded into the KV. Each turn the engine diffs the freshly rendered tokens
@@ -135,6 +137,16 @@ that opening as the generation prompt, so whatever the format closes an answer w
 where the vocabulary does not stop on it.
 
 ## Cancel
+
+`SessionConfig::stop` optionally borrows a caller-owned `std::atomic<bool>` until `open()` returns.
+Every placement attempt, including an explicit fallback, uses the outer open's flag; a cancelled
+placement is not retried or recorded as a device failure. Model weight loading (including a separate
+MTP head and the answer-check reference) reads it through llama.cpp's public progress callback.
+Opening also checks between its stages and drops an attempt that succeeded after cancellation.
+It returns no session and sets `error` to "the load was stopped". In-flight metadata reads, context
+creation, driver calls, warm-ups and weight-copy stages can finish before the next boundary; this
+is cooperative cancellation, not a guarantee of immediate return. The flag is not used by later
+generation. The fallback/late-success policy is covered without a model by `tests/opening_stop_test.cpp`.
 
 `Session::cancel()` is thread-safe and interrupts an in-flight `generate()` at the next decode
 boundary via llama's abort callback (installed unconditionally at open, so it works in serial and

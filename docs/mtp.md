@@ -5,7 +5,8 @@ trained into the gguf, then verifies every drafted token in a single wider decod
 
 Unlike [turbo top-k](settings.md#speed-and-quality) and
 [expert dropping](expert-dropping.md), this one is **not** a quality trade: a draft is accepted only
-when it equals the target model's own argmax at that position, so nothing is approximated and no
+when it equals the token the target model itself produces at that position (its argmax, or under a
+sampling chain its draw, [below](#under-a-sampling-chain)), so nothing is approximated and no
 weight is skipped. The quality is the full model's.
 
 ## It is exact, but it is not bit-reproducible
@@ -122,14 +123,16 @@ own (`convert_hf_to_gguf.py --mtp`), and `--mtp-head FILE` opens such a file as 
 the way llama.cpp's speculative driver opens a draft head: the head drafts in its own context, which
 reads the target's hidden states, while the target is the model file as it is. The head is loaded
 whole, and is not the streamer's (one layer, small beside the model). Where it lives is the plan's
-decision (`mtp-head-on-devices`): where the plan arms a device expert cache (a device computes
-this model's experts faster than the host by the margin), the head follows the experts to that
-device and takes its bytes from the cache, so the target keeps the placement it was fitted;
-otherwise it drafts on the host. Measured why on a 12 GB card with 8 slow cores: the head drafting
-on the host cost 35 ms of a 65 ms token and lost to no head at all (9.9 against 15.5 tok/s).
-Placed on a device at llama.cpp's defaults instead, before this rule, it was measured worse: the
-fitter gave the target 3.2 GB of a 24 GB card to make room for it, and the draft's first read of
-the target's hidden states crashed; the plan now never lets the head take from the target's layers.
+decision (`mtp-head-on-devices`), the rule that places every draft file
+([hardware-planning.md](hardware-planning.md#where-a-draft-file-is-computed)): it goes on the device
+that computes dense weights fastest, beside a device expert cache whose bytes it takes, or beside the
+fitter's layers in the room the plan leaves free, or in room whole layers' experts give by moving to
+the host where the faster pass is worth more; otherwise it drafts on the host. Measured why on a 12 GB
+card with 8 slow cores: the head drafting on the host cost 35 ms of a 65 ms token and lost to no head
+at all (9.9 against 15.5 tok/s). Placed on a device at llama.cpp's defaults instead, before this rule,
+it was measured worse: the fitter gave the target 3.2 GB of a 24 GB card to make room for it, and the
+draft's first read of the target's hidden states crashed. So the plan never takes a layer's dense part
+from the device for a draft: only experts move, and every layer stays where the fitter put it.
 
 The converter needs the checkpoint, and the head is a small part of it, so
 `scripts/fetch-hf-subset.py` fetches only the tensors named by its patterns with HTTP range requests
@@ -139,6 +142,13 @@ and writes a directory the converter reads like the checkpoint:
         --include 'embed_tokens' --include '^lm_head' --out mtp-src
     python3 scripts/convert-mtp-head.py mtp-src --like model-00001-of-00002.gguf --outfile head.gguf
     bmoe-cli -m model.gguf --auto --mtp --mtp-head head.gguf
+
+With `--auto` and without `--mtp`, the file is the head paired with the model: the plan weighs drafting
+with it beside no draft, across loads, the way it weighs a head inside the model, and arms it only where
+it decodes faster ([hardware-planning.md](hardware-planning.md)). Before 0.52.1 `--auto --mtp-head FILE`
+without `--mtp` was refused.
+
+    bmoe-cli -m model.gguf --auto --mtp-head head.gguf
 
 `convert-mtp-head.py` runs `convert_hf_to_gguf.py --mtp` unchanged but for one fact it takes from the
 model file the head will draft for: the tokenizer's pre-tokenizer name. The converter recognises a
@@ -198,6 +208,9 @@ without thermal gating, so the *mechanism* counters are the trustworthy part, no
 
 ## Stopping early when the head is unsure (`--mtp-p-min`)
 
+The same floor applies to a draft model ([drafter.md](drafter.md)): it is the draft's own
+confidence, whoever drafts with weights.
+
 The draft loop already knows how confident the head is in each token it proposes. `--mtp-p-min F`
 stops drafting as soon as that confidence falls below `F`; at the default `0` it never stops and
 always drafts the full width.
@@ -211,9 +224,47 @@ and at draft 3 above roughly half of them were rejected.
 It is a knob rather than a default because the useful value is a property of the device's balance
 between drafting cost and acceptance, and 0 is what the host numbers were measured at.
 
-Speculation requires greedy decoding: `validate()` rejects `--mtp` together with `--temp > 0`,
-because acceptance under a sampling chain would depend on which draws happened to agree and the run
-would no longer be the single-token run it claims to be.
+## Under a sampling chain
+
+Speculation runs at any `--temp`, with any penalty (`--presence-penalty`, `--frequency-penalty`,
+`--repeat-penalty`), and under a request's own sampling. Greedy, a draft is checked against the
+argmax. With a sampling chain it is checked against a **draw**: at each drafted position the loop
+draws the token the unspeculated run would emit there, with the same chain, and keeps the draft while
+the draw equals it. The first draw that differs ends the group and *is* the next token. It is carried
+to the next step and not drawn again from the same row. So every emitted token costs exactly one
+draw, in the order the unspeculated run makes them, and a chain's state (its RNG, its penalty window,
+the grammar) moves exactly as it does without speculation. This is llama.cpp's
+`common_sampler_sample_and_accept_n`, written against the public `llama_sampler` API. The draft
+context sees every turn, so a conversation keeps its draft whatever its requests sample.
+
+One case spends draws the unspeculated run never makes: a turn that ends while it holds draws not
+yet emitted, at a stop string inside an accepted group or by a cancel. They were made when the drafts
+were checked, so the reply is the same, but the chain has moved past them. A request's own chain ends
+with its turn; the session's chain is carried into the next one, so with a fixed `--seed` a later turn
+can differ from the same conversation run without speculation.
+
+What that buys is the caller's distribution, not an approximation of it. With a fixed `--seed`, a
+run that drafts nothing is the unspeculated run token for token (gate G13d), and a chain cut to one
+candidate verifies exactly as greedy does (G13e). Once a verify batch is wide, the batched-verify
+caveat above applies, and under sampling it reaches further. Where the wide verify rows reproduce the
+single-token rows bit for bit, a sampled run that accepts drafts is still the unspeculated run token
+for token. Where they differ, as on a phone, argmax moves only at a near-tie, but a draw reacts to any
+change in the distribution, so a sampled text parts from the unspeculated one early. Each token is
+still drawn from the target's own distribution at its position, as the wide batch computes it.
+
+Acceptance is lower than greedy, since a draft must now match a draw rather than the most likely
+token, and the hotter the chain the lower it gets. Whether speculation pays at a given temperature
+is the same measurement as greedy, on the same device.
+
+## Under `--auto`
+
+The plan arms the model's own head where a verify's reads stay in memory and the front-end keeps
+records: the model held whole, or served from a device expert cache that holds a verify's experts
+(experimental). It keeps the head only where it decodes faster: one load times it with the head and one
+without, and the head stays where it wins by 10%. It drafts 3 tokens (`PlannerPolicy::draft_tokens`)
+unless `--draft` is typed. Where the model streams on the cores it is never offered, for the reason above
+([hardware-planning.md](hardware-planning.md#a-model-held-in-memory-drafting-with-its-own-head)), nor
+to a session that samples (`--temp` above 0, or a penalty): there `--mtp` arms it.
 
 ## How it is wired
 
@@ -237,14 +288,20 @@ from that and are easy to get wrong:
 
 - The capture warm-up has to run on the **draft** context too. The MTP graph is only ever built by a
   decode there, so a warm-up on the target alone never harvests the head's expert tensors, and they
-  would stay mmap-resident — the fault storm streaming exists to avoid.
+  would stay mmap-resident — the fault storm streaming exists to avoid. What it decodes is then
+  dropped from **both** contexts by the warm-up itself (`capture_warmup`), whoever asked for it: a
+  draft context left holding the warm-up's position 0 refuses the first prefill, which starts at 0
+  again, and the first turn of a conversation does not rewind the draft context (there is no earlier
+  turn to rewind to). That turn failed and the server closed the session; `--auto` asks for a capture
+  on every model it has no routing record for yet (`record_unstreamed`), streamed or not.
 - Prefill goes through the driver as well. The draft context's KV must reach the last prompt
   position or the first draft is conditioned on a state that never saw the prompt.
 
 Per step the loop is: draft `--draft` tokens from the head, decode
-`[confirmed token, drafts…]` asking for logits at every position, accept the longest prefix whose
-argmax matches, let the draft context catch up on **that prefix**, roll the target's KV back over the
-rejected tail, and read the next token for free out of the logits at the first unverified position.
+`[confirmed token, drafts…]` asking for logits at every position, accept the longest prefix the
+target agrees with (its argmax, or its draw under a sampling chain), let the draft context catch up
+on **that prefix**, roll the target's KV back over the rejected tail, and read the next token for
+free out of the logits at the first unverified position.
 
 ### The catch-up runs on the accepted prefix, not the whole batch
 
@@ -274,8 +331,8 @@ acceptance around 60%, roughly one position per group stops being computed and s
 mtp: 41/63 drafts accepted (65.1%), 2.31 tokens per verify decode (57 decodes for 132 tokens)
 ```
 
-- **Acceptance** is a property of the model's trained head, not of this engine. It bounds everything
-  else: at 0% the feature is pure overhead.
+- **Acceptance** is a property of the model's trained head (and, sampled, of the temperature), not of
+  this engine. It bounds everything else: at 0% the feature is pure overhead.
 - **Tokens per verify decode** is what was actually bought — the factor the decode count fell by. It
   is always below `1 + --draft`.
 - **The effective rate**, on the second line, is the one to believe. `tok/s` is computed from decode

@@ -34,7 +34,8 @@ we do not fork llama.cpp. See `docs/architecture.md` and `docs/seam.md`.
   `auto_plan` (`probe_and_plan`) runs the probes in their order and then the rules; every front-end
   plans through it rather than calling the probes itself. `routing` is the model's own routing
   record as a value (the LRU replay behind its hit curve, `docs/measured-planning.md`), and
-  `measured_knobs` the verdicts the first answer measured for the lossless knobs; `model_records`
+  `measured_knobs` the verdicts the first answer measured for the lossless knobs; `serving_side` the
+  one rule that ranks a device against the cores on a request, used by the load and the plan; `model_records`
   keeps both on disk, keyed by `model_fingerprint` (and a verdict by `hardware_fingerprint`), in the
   folder the front-end names. Every front-end names the same one (`frontend/user_dirs`), so `--auto`
   is one behaviour on the CLI, the server and the apps.
@@ -56,13 +57,20 @@ we do not fork llama.cpp. See `docs/architecture.md` and `docs/seam.md`.
   passed through, never read.
   The init systems are the one other adapter (`service_manager.cpp`): which one answers is asked of
   the machine, and what it is handed is rendered by a pure function (`service_spec.cpp`). The agent (`docs/agent.md`) is the server's too: `agent*.{h,cpp}`,
-  `provider_protocol`, `connect`; its bundled skills are `skills/`.
+  `provider_protocol`, `connect` (with `config_edit`, the in-place settings editor Connect writes
+  through); its bundled skills are `skills/`.
 - `ui/`: the web UI (Svelte + TypeScript). Settings are rendered from `GET /api/params`: never
-  name an engine parameter in the UI. `catalog/models.json`: the model catalog, as data;
+  name an engine parameter in the UI. `design/`: the look (palettes, the mark, the faces) once;
+  `scripts/design.py` writes every UI's files from it (`docs/design.md`): never hand-edit those. `catalog/models.json`: the model catalog, as data;
+  `catalog/sources.json`: the publishers and rules the server discovers more models by, as data;
   `catalog/clients.json`: the apps the server can connect, as data.
-- `third_party/llama.cpp` — the pinned submodule: upstream plus two commits on the fork branch hard
-  rule 1 describes (`docs/seam.md`): the expert-ready hook `--overlap` needs, and the Hexagon backend's
-  weight writes the NPU prefill's streamed slots need. Everything else builds against stock upstream.
+- `third_party/llama.cpp` — the pinned submodule: upstream plus the commits on the fork branch hard
+  rule 1 describes (`docs/seam.md`): the expert-ready hook `--overlap` needs, the Hexagon backend's
+  weight writes the NPU prefill's streamed slots need, and, since 0.51.0 and by decision, the
+  experimental device expert cache with the RPC fix its gates need (section 3c). Everything else
+  builds against stock upstream.
+- `docs/decision-tree.md` + `scripts/decision-tree.py` — every decision the code makes, as a tree
+  held to the code by `// dt:<id>` markers (hard rule 8).
 - `tests/` — byte-identity gates. `examples/android/` — the Android app, a client of `bmoe-server`
   (shipped in the APK, run as a child process; no engine logic in Kotlin). `examples/ios/` — the iOS
   app (`app/`: `bmoe_server` run on a thread, since an app there may not start a process, and
@@ -77,7 +85,8 @@ scripts/build-host.sh
 cd build && ctest --output-on-failure         # byte-identity gates (needs python3 + gguf)
 ```
 
-Desktop app: `cd ui && npm ci && npm test && npm run build`, then the CMake build above stages
+Desktop app (Node 22.12+, the floor of `ui/package.json`'s `engines` and what CI pins):
+`cd ui && npm ci && npm test && npm run build`, then the CMake build above stages
 `ui/dist` and the catalog beside `build/bin/bmoe-server` (run it, open `http://127.0.0.1:8765/`).
 
 Android CLI: `pwsh scripts/build-android.ps1` (needs the NDK), then build the APK in
@@ -117,6 +126,12 @@ Android CLI: `pwsh scripts/build-android.ps1` (needs the NDK), then build the AP
    identifying data (device model codes, local paths, addresses) before landing in `docs/`;
    phrase the test device generically. After a squash-merge, verify the landed tree
    (`git ls-tree`) before pushing anything else.
+8. **The decision tree follows the code.** `docs/decision-tree.md` holds every branch the engine
+   takes, from the front-ends to one MoE layer. Each node quotes its condition from the code, and a
+   `// dt:<id>` marker sits on the line above it. A change that adds, removes or alters a branch
+   updates its node and marker in the same PR. A PR states which nodes it touches:
+   `scripts/decision-tree.py touched origin/main --mermaid`, pasted into the template's section.
+   `scripts/decision-tree.py check` runs in CI and fails on any drift.
 
 ## Conventions
 

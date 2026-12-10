@@ -256,6 +256,23 @@ std::string ModelLibrary::projector_for(const std::string & path) {
     return bmoe::server::projector_for(model, files);
 }
 
+std::string ModelLibrary::drafter_for(const std::string & path) {
+    const GgufHeaderFacts model = probe_gguf_header(path.c_str());
+    if (!model.ok || file_role(model) != FileRole::Model) return "";
+    std::error_code ec;
+    const fs::path folder = fs::u8path(path).parent_path();
+    std::vector<CompanionFile> files;
+    for (const fs::directory_entry & e : fs::directory_iterator(folder, ec)) {
+        if (ec) break;
+        if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
+        const std::string p = e.path().u8string();
+        if (p == path) continue;
+        // Headers only, as above.
+        files.push_back({p, probe_gguf_header(p.c_str())});
+    }
+    return bmoe::server::drafter_for(model, files);
+}
+
 const CatalogEntry * ModelLibrary::find(const std::string & id) const {
     for (const CatalogEntry & e : catalog_)
         if (e.id == id) return &e;
@@ -467,18 +484,35 @@ ModelLibrary::DownloadRefusal ModelLibrary::delete_partial(const std::string & i
     return {};
 }
 
-ModelLibrary::DownloadRefusal
-ModelLibrary::delete_model(const std::string & rel, const std::string & loaded, uint64_t & freed) {
+ModelLibrary::DownloadRefusal ModelLibrary::delete_model(const std::string & rel,
+                                                         const std::string & root,
+                                                         const std::vector<std::string> & deletable,
+                                                         const std::string & loaded,
+                                                         uint64_t & freed) {
     freed = 0;
     ModelDeletion d;
     bool not_found = false;
     std::string err;
-    const std::string dir = models_dir();
+    const std::string models = models_dir();
+    std::string dir = models;
+    if (!root.empty()) {
+        // The root is matched against the folders allowed, by identity, never used as the client
+        // spelled it: a client names one of those folders, not a place on disk.
+        dir.clear();
+        for (const std::string & r : deletable) {
+            std::error_code ec;
+            if (fs::equivalent(fs::u8path(r), fs::u8path(root), ec) && !ec) {
+                dir = r;
+                break;
+            }
+        }
+        if (dir.empty()) return {403, "models are deleted from the models folder or a folder added here"};
+    }
     if (!find_model_to_delete(dir, rel, d, not_found, err)) return {not_found ? 404 : 400, err};
     if (deletion_touches(d, loaded)) return {409, rel + " is loaded: unload it first"};
     std::lock_guard<std::mutex> lk(m_);
     // A download writes its files at the top of the models folder, by the names its entry lists.
-    if (d.folder.empty())
+    if (d.folder.empty() && dir == models)
         for (const auto & [id, job] : jobs_) {
             if (job->finished) continue;
             const CatalogEntry * e = find(id);

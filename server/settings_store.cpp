@@ -1,5 +1,8 @@
 #include "settings_store.h"
 
+#include "atomic_file.h"
+
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -42,6 +45,9 @@ std::vector<std::string> SettingsStore::load() {
                     if (d.is_string()) folders_.scan_dirs.push_back(d.get<std::string>());
         }
     }
+    if (doc.contains("recent_models") && doc["recent_models"].is_array())
+        for (const json & r : doc["recent_models"])
+            if (r.is_string() && recent_.size() < k_recent_models) recent_.push_back(r.get<std::string>());
     for (auto it = values.begin(); it != values.end(); ++it) {
         const ParamDesc * d = find_param(it.key());
         std::string s, err;
@@ -96,16 +102,25 @@ bool SettingsStore::forget_missing_model(const std::function<bool(const std::str
     std::lock_guard<std::mutex> lk(m_);
     if (launch_.count("model")) return false;
     const auto it = user_.find("model");
+    // dt:srv.forget-missing
     if (it == user_.end() || it->second.empty() || exists(it->second)) return false;
     user_.erase(it);
     save_locked();
     return true;
 }
 
-void SettingsStore::apply_plan(std::map<std::string, std::string> values, json decisions) {
+void SettingsStore::apply_plan(std::map<std::string, std::string> values, json decisions, std::string model) {
     std::lock_guard<std::mutex> lk(m_);
     plan_ = std::move(values);
     decisions_ = std::move(decisions);
+    plan_model_ = std::move(model);
+}
+
+void SettingsStore::clear_plan() {
+    std::lock_guard<std::mutex> lk(m_);
+    plan_.clear();
+    decisions_ = nullptr;
+    plan_model_.clear();
 }
 
 RunConfig SettingsStore::config_with_plan(const std::map<std::string, std::string> & values) const {
@@ -118,8 +133,24 @@ RunConfig SettingsStore::config_with_plan(const std::map<std::string, std::strin
     return c;
 }
 
-RunConfig SettingsStore::build_locked() const {
+RunConfig SettingsStore::operator_config_locked() const {
     RunConfig c = defaults_;
+    std::string err;
+    for (const auto * layer : {&user_, &launch_})
+        for (const auto & kv : *layer)
+            if (const ParamDesc * d = find_param(kv.first)) d->set(c, kv.second, err);
+    return c;
+}
+
+bool SettingsStore::plan_in_force_locked(const RunConfig & operator_config) const {
+    return !plan_.empty() && operator_config.model_path == plan_model_;
+}
+
+RunConfig SettingsStore::build_locked() const {
+    RunConfig c = operator_config_locked();
+    // dt:srv.layers
+    if (!plan_in_force_locked(c)) return c;
+    c = defaults_;
     std::string err;
     for (const auto * layer : {&plan_, &user_, &launch_})
         for (const auto & kv : *layer)
@@ -134,17 +165,13 @@ RunConfig SettingsStore::config() const {
 
 RunConfig SettingsStore::planning_config() const {
     std::lock_guard<std::mutex> lk(m_);
-    RunConfig c = defaults_;
-    std::string err;
-    for (const auto * layer : {&user_, &launch_})
-        for (const auto & kv : *layer)
-            if (const ParamDesc * d = find_param(kv.first)) d->set(c, kv.second, err);
-    return c;
+    return operator_config_locked();
 }
 
 RunConfig SettingsStore::api_config() const {
     std::lock_guard<std::mutex> lk(m_);
     RunConfig c = build_locked();
+    // dt:srv.api-think
     if (!launch_.count("think") && !user_.count("think")) c.think = true;
     return c;
 }
@@ -198,9 +225,24 @@ void SettingsStore::set_model_folders(ModelFolders f) {
     save_locked();
 }
 
+std::vector<std::string> SettingsStore::recent_models() const {
+    std::lock_guard<std::mutex> lk(m_);
+    return recent_;
+}
+
+void SettingsStore::note_loaded(const std::string & model_path) {
+    if (model_path.empty()) return;
+    std::lock_guard<std::mutex> lk(m_);
+    if (!recent_.empty() && recent_.front() == model_path) return; // a reload writes nothing
+    recent_.erase(std::remove(recent_.begin(), recent_.end(), model_path), recent_.end());
+    recent_.insert(recent_.begin(), model_path);
+    if (recent_.size() > k_recent_models) recent_.resize(k_recent_models);
+    save_locked();
+}
+
 json SettingsStore::plan_decisions() const {
     std::lock_guard<std::mutex> lk(m_);
-    return decisions_;
+    return plan_in_force_locked(operator_config_locked()) ? decisions_ : json(nullptr);
 }
 
 void SettingsStore::save_locked() const {
@@ -211,18 +253,11 @@ void SettingsStore::save_locked() const {
     if (auto_plan_set_) doc["auto_plan"] = auto_plan_;
     if (!folders_.models_dir.empty() || !folders_.scan_dirs.empty())
         doc["model_folders"] = {{"models_dir", folders_.models_dir}, {"scan_dirs", folders_.scan_dirs}};
+    if (!recent_.empty()) doc["recent_models"] = recent_;
 
-    // Write-then-rename, so a crash mid-write leaves the previous file rather than half of one.
-    std::error_code ec;
-    const fs::path p = fs::u8path(path_);
-    fs::create_directories(p.parent_path(), ec);
-    const fs::path tmp = p.string() + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return;
-        out << doc.dump(2) << "\n";
-    }
-    fs::rename(tmp, p, ec);
+    // Best effort, like every save here: a file that cannot be written keeps the previous one.
+    std::string err;
+    write_file_atomic(path_, doc.dump(2) + "\n", false, err);
 }
 
 } // namespace bmoe::server

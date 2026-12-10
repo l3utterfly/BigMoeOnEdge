@@ -1,6 +1,6 @@
 # The seam: how we hook llama.cpp without forking it
 
-Everything that connects BigMoeOnEdge to llama.cpp goes through two public mechanisms.
+The serial expert streamer connects to llama.cpp through two public mechanisms.
 This file documents the exact contract so it can be re-verified when the submodule is
 updated.
 
@@ -65,6 +65,20 @@ its control flow. It stays inside the same callback contract; nothing is patched
 `gguf_init_from_file(..., no_alloc=true)` + `gguf_get_data_offset` +
 `gguf_get_tensor_offset` (all public) give each tensor's absolute byte offset in the file,
 without loading any tensor data. We match these to the captured tensors by name.
+
+## Model-load cancellation (public API)
+
+`llama_model_params.progress_callback` and `progress_callback_user_data` borrow the opening
+caller's atomic stop flag (`SessionConfig::stop`). The callback returns false after cancellation,
+so llama.cpp aborts the weight load and owns cleanup of that failed load. The main model, the
+answer-check reference and a separate MTP head use the same flag. Native placement fallbacks
+inherit the outer open's flag, not an unrelated flag from the fallback configuration.
+
+The engine also checks between opening stages and before accepting a placement. A cancelled open
+returns no session with "the load was stopped", without treating it as a device-failure verdict.
+The callback does not interrupt metadata parsing, context allocation, driver calls, warm-ups or
+dense copies in the middle of their work; these can finish before the next cooperative check.
+No llama.cpp patch or submodule change is needed for this contract.
 
 ## 3. The expert-ready hook (fork extension)
 
@@ -143,9 +157,99 @@ back for weights only:
   (`rsp.seq == batch_rsp_seq + 1` asserted, or `dspqueue_read` failed). No op writes a weight, so a
   weight write has nothing to wait for; other buffers still flush.
 
-Nothing changes off Hexagon: the commit touches only `ggml/src/ggml-hexagon`. Sunset: when upstream
+Over upstream's Hexagon 2.0 (the 0.52 base), a weight the backend stores lowered to F16 (its internal
+F32 lowering) is packed as upstream packs it, ahead of the tiling: the tiling applies only to the weights
+the lowering leaves alone. The `set_tensor_2d` and `set_tensor_n` entries still flush and do not tile, as
+before; upstream calls them only from a tensor-split backend and a session-state restore, and the engine
+writes weights through `ggml_backend_tensor_set` alone.
+
+Hexagon 2.0 also fuses ops after the fact: an `rms_norm`+`mul` folded into the matmul that reads it, a matmul's
+GLU, the GDN state, the SSM concat. Each pass drops the folded producer's output once no other node of the
+graph it was handed reads it. Here that graph is a view: the scheduler computes a split in parts wherever the
+eval callback asks to see a node, and the arena's pacing asks at every layer's routing. The expert matmuls
+after the routing read the ffn norm that the part before it had fused into the router's matmul and never
+written, so the device prefill matched the host on 0 of 31 positions (0.52.0 to 0.52.2) and was refused at
+every load. A second fork commit makes the passes check the whole graph's use counts, which a view shares, and
+keep an output read in a later part. A graph computed whole fuses as before. Sunset: when upstream's passes
+weigh a view's outside readers, which is a fix for any eval-callback user and is to be proposed there.
+
+Nothing changes off Hexagon: the commits touch only `ggml/src/ggml-hexagon`. Sunset: when upstream
 tiles on a weight write and leaves the session alone there, or gives a streamer another public way to
 refill a weight buffer between graphs, this commit is dropped at the next bump.
+
+## 3c. Device expert cache levers (experimental fork branch)
+
+The fork branch the 0.52.0 release pins, `bmoe/rc-0.52.0-qwen4` of `Helldez/llama.cpp`, carries it as one commit on
+top of the hook and the Hexagon fix: the squash of the experimental branches it grew on
+(`bmoe/moe-cache-exp-2611`, then `bmoe/lossless-cache-2811` for the cache lent to a prompt and the read-ahead of
+verify batches, `bmoe/footprint-cut-2811` which moves the host-writable memory out of ggml's interfaces,
+`bmoe/cache-warm-2811` for the cache warmed at load, and `bmoe/wide-read-warm-2811` which counts what a large
+batch's expert copies cost), moved onto upstream `b9073e5` and then, unchanged, onto `dd6b0fa`. At the first of those bases upstream's own cache gained a
+bank of scale rows per expert tensor for FP8 and NVFP4 experts (#28898), which only its uploads wrote: the
+commit's in-place fills, the warm and the read-ahead write the scale rows of the slots they fill too, and
+lending is refused for a cache that holds scales, which live in the cache's own buffer. A model with no
+scaled experts allocates no scale rows, and nothing in its path changed. The read-ahead also takes the
+tokens of the batch from the ids' size, as upstream's lookup now does (#33133): a copy of the ids made by
+the scheduler, where the experts are selected on another backend (a looped model's later passes on a
+layer split), has no source to read the shape from. A last commit makes an RPC alloc-size query send its
+sources' shape and not their memory: upstream's server now checks every tensor it is sent against its buffer,
+and a cache bank parked while its graphs are reserved points past the small buffer it is parked in (the gates'
+device is RPC). It is not proposed upstream yet, and it touches llama.cpp more than this project's rule allows
+(hard rule 1 asks for a single small commit): it ships by decision since 0.51.0, and the levers below are each
+a candidate to upstream or to shrink, so the pin can return to the hook branch alone.
+
+- **Host-writable device memory**: a backend whose device works on the host's own memory exports
+  `ggml_backend_buffer_get_host_base` through its registry's public `ggml_backend_reg_get_proc_address`
+  (Metal shared buffers, Vulkan host-coherent memory on integrated GPUs, CUDA managed memory on
+  integrated devices); no ggml interface or header changes. llama.cpp asks each cache device's registry for
+  that function once, when the MoE cache is built (`llama_moe_cache::host_ptr`), takes host
+  buffers as they are, and uploads wherever the answer is none. The MoE cache writes its slots, slot
+  maps and read-ahead with stores there, and names no backend. (`ggml_backend_dev_buffer_from_host_ptr`
+  would not do: it covers only memory llama.cpp allocates itself, not the scheduler's compute buffers a
+  lent cache, a wide pass's expert copies and the lookup's results live in, and among the device
+  backends only Metal reports it.)
+- **MoE cache**: `llama_set_moe_cache_fill` (misses written in place by a caller), `llama_moe_cache_warm`
+  (free slots filled at load with given experts, hottest first, on the path the misses take; nothing
+  evicted, stops where the cache is full: 58 lines), and
+  `llama_context_params::moe_cache_read_ahead`
+  (for every batch the cache serves, predicted and filled ahead only where the host writes the cache in
+  place: elsewhere no prediction is built) and `moe_cache_lend` (the cache in the compute buffer, lent to a large batch; where the
+  host does not write that memory in place the misses are uploaded into it on the backend's queue).
+- **What a large batch's expert copies cost** (`bmoe/wide-read-2811`, diagnostics only): a pass wider than
+  the cache serves builds with the host's expert tensors, and the copy callback reads the pass's ids once per
+  layer, copies the experts the cache holds from its banks and uploads the others. When the context is freed,
+  llama.cpp logs the expert weights copied, the ids reads and the time they waited on the device, the uploads
+  (calls and MiB), the copies from the cache and the callback's host time
+  (`llama_context: large batches: ...`), with or without a cache, so the cache's side and the fitter's
+  placement compare on the same line.
+- **Compute buffer room for a lent cache**: `ggml_gallocr_set_min_buffer_size` /
+  `ggml_backend_sched_set_min_buffer_size` (a buffer reserved larger than its graphs need),
+  `ggml_gallocr_get_buffer` / `ggml_backend_sched_get_buffer`, and `ggml_backend_buffer_alias` (a
+  weights-usage view of the compute buffer the banks are bound through, which keeps the viewed buffer's
+  interface, since backends compare it to recognise their own buffers, and frees none of its memory).
+
+bmoe drives them through `RunConfig::moe.device_cache_fill_lanes`, `device_cache_read_ahead`,
+`device_cache_lend` and `device_cache_warm`, and fills misses from the file with
+`core/src/moe/cache_fill.cpp`. Sunset: dropped with the branch if the levers do not earn a place.
+
+## 3d. A model larger than memory is not prefetched whole
+
+The model loader asks the kernel to read every file it maps without lazy ranges ahead of use (a
+whole-file `WILLNEED`). For a model larger than the memory that read fills the page cache with pages
+that are dropped before they are used, and the load waits for it: on a phone with 22.9 GiB of RAM a
+larger model was ready after 46 s instead of 10-14 s, reading ~66 GiB instead of 8-11, and lmkd killed
+the server; on a 16 GB Mac the same whole-file advice cost ~90 s against 3-5 s without it
+(#627, #777). The fork commit (by @intel00000, brought by @pt7777, `Helldez/llama.cpp#3`) adds the
+files' sizes before prefetching and skips the prefetch where they exceed the free memory the CPU
+backend device reports, with an INFO line; a model that fits is prefetched as before. One rule for
+every platform: the free memory is the backend's own query, no `#ifdef`, no environment variable. On
+Linux, Android and macOS that query reports all RAM as free, so the check sees a model larger than the
+RAM, not memory other processes hold. Sunset: dropped at the bump where upstream checks the size itself.
+
+A model smaller than the RAM is still prefetched, and on Linux that prefetch maps every page into the
+process (`MAP_POPULATE`), where page-cache advice cannot drop it while the mapping lives. The streamer
+does not rely on the check for that case: once it has rebound the experts it hands their pages back from
+the mapping itself (`ExpertStreamSource::hand_back_mapped`, #837).
 
 ## The chat glue: llama.cpp `common` (not the streaming seam)
 
@@ -193,6 +297,17 @@ suggestion it can decline (LFM2.5 does), while a model that declares none separa
 structurally and cannot. Both facts come from the loaded model, never from its name.
 `tests/think_control_test.cpp` pins all of it against the vendored templates, again with no model.
 
+How *hard* a model reasons crosses the same two places. A reasoning effort (`--reasoning-effort`, a
+request's `reasoning_effort`) is handed to the template as its `reasoning_effort` variable through
+`common_chat_templates_inputs::chat_template_kwargs`, as llama-server hands it; what the engine knows of
+a template's levels it reads from `common_chat_templates_get_caps` (`reasoning_effort_levels`,
+`reasoning_effort_rejected`), so `core/` holds no list of levels. A reasoning budget
+(`--reasoning-budget`, a request's `reasoning_budget_tokens`) is `common/reasoning-budget.h`'s sampler
+(`common_reasoning_budget_init`, `_get_state`), built in `chat_parse.cpp` over the span the applied
+template declares (`thinking_start_tag`, `thinking_end_tags`) and applied in the session's own
+sampling step beside the tool grammar, since the session does not use `common_sampler`. Both are
+`common`, re-read on every bump; `think_control_test` and `chat_messages_test` cover them.
+
 ### Request-local output constraints
 
 The server maps `response_format` and the top-level `json_schema` field to a serialized schema
@@ -201,7 +316,11 @@ on the generation request. `session.cpp` passes it to
 and parser rule together, including the template's reasoning structure. The returned
 `common_chat_params::grammar` is applied by the existing `detail::ToolGrammar` in
 `chat_parse.cpp`; non-lazy grammars receive the generation prompt before the first generated
-token. Speculative acceptance also checks that grammar before accepting a drafted token.
+token. The grammar a template ships with its tools is, since the llama.cpp base of 2026-11-25, one
+of those: on from the first token, over free text up to the call's opening (the opening token
+itself where the vocabulary has one), rather than a lazy grammar waiting on a trigger. Prose in the
+reasoning span stays free under it; a call the model opens inside the span is held to it, as the
+template's parser ends the reasoning there and reads a call. Speculative acceptance also checks that grammar before accepting a drafted token.
 
 This shares the template and sampling path used for tools. No code calls the JSON-to-grammar
 converter directly, no second grammar sampler competes with the template's grammar, and the
@@ -225,9 +344,12 @@ saved beside it with `common_speculative_get_state`, as the server does. See [se
 
 ### Speculative decoding
 
-Only the MTP source crosses into `common`. The verify half of the loop — the wide batch, the argmax
-acceptance, the KV rollback — is written against public `llama.h` alone, and so is the n-gram draft
-source, which is why `--ngram` needs nothing from `common` at all. `core/include/bmoe/ngram_draft.h`
+Only the two sources that draft with weights cross into `common`: the model's head (`--mtp`) and a
+draft model in a file of its own (`--drafter`, [drafter.md](drafter.md)), and they cross in one
+place, `core/src/engine/draft_driver`. That module asks `common_speculative_types_from_gguf` what a
+draft file is and builds the driver for it, so no other file of the engine names a kind of drafter. The verify half of the loop — the wide batch, the
+acceptance against the argmax or a draw, the KV rollback — is written against public `llama.h` alone,
+and so is the n-gram draft source, which is why `--ngram` needs nothing from `common` at all. `core/include/bmoe/ngram_draft.h`
 does not even include `llama.h`: it is written over `int32_t` token ids, which is what `llama_token`
 is, so the drafting policy stays on the pure-policy side of the seam and is unit-tested with no model
 and no native backend (`tests/ngram_test.cpp`). See [ngram.md](ngram.md).
@@ -256,7 +378,12 @@ Unlike the public-C-API streaming seam, `common` is **not a stable API** — it 
 between upstream versions. So a submodule bump may require updating this chat glue in
 `session.cpp` / `chat_parse.cpp` / `thinking_control.cpp`; the build and gates catch a break at
 compile time rather than at runtime (`tests/chat_parse_test.cpp` and
-`tests/think_control_test.cpp` cover these seams directly). This
+`tests/think_control_test.cpp` cover these seams directly). A break that compiles is caught by
+`tests/chat_turn_parse_test.cpp`: for every family llama.cpp vendors both a template and a
+vocabulary for (`models/templates`, `models/ggml-vocab-*.gguf`), a turn is rendered over the
+vocabulary and the model's output read back with the id of each token, as the session holds it.
+A template's parser may match its markers by token id: v0.51.0 handed it text alone, and Gemma 4's
+turn header showed in every answer. A new family is one fixture row. This
 trade-off is deliberate and is also noted at the link site in the root `CMakeLists.txt`. The
 gates themselves run with the template off (raw prompt), so they stay deterministic and are
 unaffected by this dependency.
@@ -359,8 +486,12 @@ git rebase <newer-upstream-tag> && git push origin bmoe/expert-ready-hook-<ddmm>
 # in this repo: move the submodule to the rebased commit, rebuild, run the gates
 cd third_party/llama.cpp && git fetch origin && git checkout <rebased-commit>
 cd ../.. && git add third_party/llama.cpp && scripts/build-host.sh
-cd build && ctest --output-on-failure     # gates must stay green
+cd build && ctest --output-on-failure     # gates must stay green, chat_turn_parse included
 ```
+
+The chat glue reads `common`, which a bump may change without a compile error. `ctest` runs
+`chat_turn_parse` with the rest; on a bump, read its lines too, and add a row when the new
+upstream vendors a template and vocabulary for a family it did not have.
 
 When the sunset condition lands (upstream ships the readiness callback) this collapses back
 to a plain `git checkout <newer-tag>` against `ggml-org/llama.cpp` with no branch to carry.
@@ -386,7 +517,9 @@ the model this base adds, 24 blocks run as 48 layers.
 Nothing in the engine names such a model. At capture the hook reads, for every layer of the graph,
 which block's weights its nodes take as sources (`RouterHook::block_of`: the first block weight a
 layer reads, with the matrix of its indexed matmul, the expert tensor itself, having the last word)
-and the order the graph reaches its layers in (`layer_order`). The streamer then loads a routing
+and the order the graph finishes its layers in (`layer_order`, by each layer's last node: a graph
+may compute a few of a later layer's nodes ahead of everything, as Hy4 Flash does with its n-gram
+lookups, and the order its layers start in would then put that layer first). The streamer then loads a routing
 node's experts for the block, the device arena walks its slots in the graph's order instead of
 counting up (`DeviceExpertArena::set_graph_order`), and the planner counts a token's demand over
 the layers the engine numbers (`ModelProfile::n_layer` against `n_block`,
@@ -395,24 +528,50 @@ pass's experts for a block that does not exist and computed on whatever the tens
 text, different at every start, and no error. The tiny model `scripts/make-tiny-moe.py --arch
 inkling2_loop` is its gate.
 
-Pinned submodule at the time of writing: `Helldez/llama.cpp` branch
-`bmoe/expert-ready-hook-2011`, commit `09e3dc4`: the Hexagon weight-writes commit (section 3b) on
-`49d1367`, the expert-ready-hook commit (section 3), in the variant that also answers the CPU registry's `get_proc_address` so a build that
-loads the CPU backend as a module reaches it, on top of upstream `ggml-org/llama.cpp` commit
-`29b52d3` of 2026-11-20 (386 commits past the previous base, tag `b12214`, `6590d25` of
-2026-11-09; the last tag before it is `b12591`). Both fork commits moved over unchanged. This base
-brings the Inkling 2 architectures, the second of which runs a core of its blocks more than once per
-token (above). Two things moved under the engine: `common_fit_params` and
-`common_get_device_memory_data` take the model as a list of paths, which the placement probe passes
-as a list of one, and the lazy grammar that failed to build for a Qwen3.5 `json_object` request with
-`tools: auto` now builds, so the request the server used to refuse may go through
-([server-api.md](server-api.md)). It also deprecates `llama_batch` and `llama_decode` for
-`llama_batch_ext` and `llama_process`: the engine's decode path is still written on the first two,
-which work as before, and the build keeps a deprecation a warning where it treats warnings as
-errors. Moving to the new batch is owed before upstream removes the old one. The op numbering
-changed (`GGML_OP_ADD1` and the two `DIAG_MASK` ops are gone) while the backend module version did
-not, so a backend module built against the previous base passes ggml's own check and must not be
-loaded by this one.
+Pinned submodule at the time of writing: `Helldez/llama.cpp` branch `bmoe/hexagon-split-fusion`, commit `283b96c`:
+the Hexagon fused-output commit (section 3b) on `bmoe/rc-0.52.0-qwen4` (`3b7be05`): the prefetch skipped for a model larger than memory (section 3d) on the RPC commit and the device expert cache
+(section 3c) on the Hexagon weight-writes commit (section 3b) on the expert-ready-hook commit (section 3), in
+the variant that also answers the CPU registry's `get_proc_address` so a build that loads the CPU backend as a
+module reaches it, on top of upstream `ggml-org/llama.cpp` commit `dd6b0fa` of 2026-12-04 (219 commits past
+the previous base, `2d5b3dd` of 2026-11-25). The hook and the prefetch commit moved over unchanged. The
+Hexagon commit met upstream's Hexagon 2.0 and the cache commit met upstream's quant scales, both resolved as
+sections 3b and 3c say. Upstream now keys the RPC client's alloc-size cache on the srcs' layout too (#33611);
+the fork's RPC commit, which sends the srcs' shape without their memory, is still needed beside it. `llama.h`
+did not change, and ggml's public headers only gained functions and renamed the scale arguments of
+`ggml_mul_mat_ext` / `ggml_mul_mat_id_ext`.
+
+The base brings **Qwen 4** (#33626). Its files are the `qwen4exp` architecture Qwen3.8-Flash-Next already
+streams on, with three additions the engine takes as they come: a tokenizer pre-type `qwen4` (Qwen 3.5's
+split, tiktoken-encoded), the 40-layer 35B-A3B, and blocks with a dense feed-forward where a file declares no
+experts. The template's compact `<think></think>` layout and its `tool` role are parsed by `common`'s
+Qwen3-Coder parser, which the engine already calls. Four other things moved under the engine at this base.
+
+- **Matmuls of FP8 and NVFP4 weights take a scale** (#28898). A weight whose type keeps its scale outside its
+  blocks (`ggml_needs_scale`) is multiplied through `ggml_mul_mat_ext` / `ggml_mul_mat_id_ext` with its scale
+  tensor, and ggml aborts on a plain `ggml_mul_mat` / `ggml_mul_mat_id` of one. The engine's own matmuls (the
+  probes, the arena's support question) build theirs through `core/src/moe/weight_matmul.h`, with a unit
+  scale. `bandwidth_probe_test` runs every such type, and it aborted before.
+- **Old FP8/NVFP4 files are refused.** A model file of these types without its `.scale` tensors no longer
+  loads ("re-convert the model"). A `MUL_MAT_ID` node may now carry the scale as `src[3]` and an activation
+  scale as `src[4]`. The engine reads only `src[0]`-`src[2]` of it, and the expert-ready hook still fires
+  before the CPU applies the scale.
+- **Recurrent states are read in place** (#28841). The gated delta net and the SSM kernels read a view of
+  the cache's state instead of a gathered copy wherever a ubatch needs no rollback snapshot, no zeroed state and
+  no cell moved: every context without speculation, the drafter's included, takes the new path on most
+  ubatches, and a context that keeps rollback slots (MTP, the speculative verify) keeps the gather. The graph
+  differs between the two (a gather or none), so it is rebuilt when a ubatch changes side; the router hook
+  finds the state by the cache's base name through either.
+- **Metal's iPhone default goes back to one command buffer per graph** (#33050 reverts #31815), where the
+  previous base split a graph into eight there. iOS may stop a command buffer that runs too long, so a
+  long prefill on an iPhone is the case to watch.
+
+The base also brings MiniCPM5 MoE, Apertus v1.5, RAON-1-mini and Amazon Ergo, which load but have no
+byte-identity gate yet, and fixes upstream's MoE cache on a looped model across two devices (#33101).
+`ggml_op` gained internal ops (`GGML_OP_CUSTOM` with no function, #33000) and ggml's version moved to 1.2.0;
+a backend module built against the previous base must not be loaded by this one. `llama_batch` and
+`llama_decode` are still deprecated for `llama_batch_ext` and `llama_process`: the engine's decode path is
+still written on the first two, which work as before, and the build keeps a deprecation a warning where it
+treats warnings as errors. Moving to the new batch is owed before upstream removes the old one.
 The hook still fires ahead of upstream's tiled `mul_mat_id` path, which G4 proves. Each bump gets
 its own fork branch and the
 previous ones stay, so every commit an old pin names remains reachable (see `.gitmodules` /

@@ -43,7 +43,7 @@ if(TARGET bmoe-cli)
     set_tests_properties(non_ascii_install_path_setup PROPERTIES FIXTURES_SETUP non_ascii_bin)
     set_tests_properties(non_ascii_install_path_cleanup PROPERTIES FIXTURES_CLEANUP non_ascii_bin)
     set_tests_properties(non_ascii_install_path PROPERTIES FIXTURES_REQUIRED non_ascii_bin
-                         PASS_REGULAR_EXPRESSION "no such device to probe")
+                         PASS_REGULAR_EXPRESSION "device not found or would not open")
 endif()
 
 # Reasoning-parser wiring regression (issue #49). Needs no model — it drives the extracted
@@ -67,6 +67,17 @@ target_compile_definitions(bmoe_chat_messages_test PRIVATE
     BMOE_QWEN35_VOCAB_PATH="${CMAKE_SOURCE_DIR}/third_party/llama.cpp/models/ggml-vocab-qwen35.gguf")
 add_test(NAME chat_messages COMMAND bmoe_chat_messages_test)
 
+# A turn read back as the session reads it, for every template family llama.cpp vendors with its
+# vocabulary: the output carries its token ids, which a template's parser may match markers by
+# (Gemma 4 in v0.51.0). Needs no model. Run on every submodule bump (docs/seam.md).
+add_executable(bmoe_chat_turn_parse_test chat_turn_parse_test.cpp)
+target_link_libraries(bmoe_chat_turn_parse_test PRIVATE bmoe_core)
+target_include_directories(bmoe_chat_turn_parse_test PRIVATE ${CMAKE_SOURCE_DIR}/core/src/engine)
+target_compile_definitions(bmoe_chat_turn_parse_test PRIVATE
+    BMOE_TEMPLATES_DIR="${CMAKE_SOURCE_DIR}/third_party/llama.cpp/models/templates"
+    BMOE_MODELS_DIR="${CMAKE_SOURCE_DIR}/third_party/llama.cpp/models")
+add_test(NAME chat_turn_parse COMMAND bmoe_chat_turn_parse_test)
+
 # The prompt stream: a prompt with images as the KV bookkeeping sees it (prefix reuse, positions,
 # cuts). Pure data, no model.
 add_executable(bmoe_prompt_stream_test prompt_stream_test.cpp)
@@ -83,6 +94,10 @@ target_include_directories(bmoe_device_answer_test PRIVATE ${CMAKE_SOURCE_DIR}/c
 add_test(NAME device_answer COMMAND bmoe_device_answer_test)
 
 # The real Session path must apply request-local grammar to both token selection sites.
+# The drafter source over two fixtures: the tiny MoE and a tiny draft model made for it.
+add_executable(bmoe_drafter_session_test drafter_session_test.cpp)
+target_link_libraries(bmoe_drafter_session_test PRIVATE bmoe_core)
+
 add_executable(bmoe_output_constraint_session_test output_constraint_session_test.cpp)
 target_link_libraries(bmoe_output_constraint_session_test PRIVATE bmoe_core)
 target_include_directories(bmoe_output_constraint_session_test PRIVATE ${CMAKE_SOURCE_DIR}/core/src/engine)
@@ -125,7 +140,9 @@ add_test(NAME params_table COMMAND bmoe_params_test)
 if(TARGET bmoe_server_core)
     add_executable(bmoe_server_test server_test.cpp)
     target_link_libraries(bmoe_server_test PRIVATE bmoe_server_core)
-    target_compile_definitions(bmoe_server_test PRIVATE BMOE_CATALOG_PATH="${CMAKE_SOURCE_DIR}/catalog/models.json")
+    target_compile_definitions(bmoe_server_test PRIVATE BMOE_CATALOG_PATH="${CMAKE_SOURCE_DIR}/catalog/models.json"
+                                                        BMOE_DEVICES_PATH="${CMAKE_SOURCE_DIR}/catalog/devices.json"
+                                                        BMOE_SOURCES_PATH="${CMAKE_SOURCE_DIR}/catalog/sources.json")
     add_test(NAME server_logic COMMAND bmoe_server_test)
 
     # The desktop app's server side: the signed release feed, backend packs, archives that would
@@ -165,6 +182,8 @@ if(TARGET bmoe_server)
     # No model, no network.
     add_executable(bmoe_agent_test agent_test.cpp)
     target_link_libraries(bmoe_agent_test PRIVATE bmoe_server)
+    # The real client catalog, connected and disconnected in a home of its own.
+    target_compile_definitions(bmoe_agent_test PRIVATE BMOE_CATALOG_DIR="${CMAKE_SOURCE_DIR}/catalog")
     add_test(NAME agent COMMAND bmoe_agent_test)
 
     # The server end to end over HTTP with the engine and the planner scripted (server.h, Embedding):
@@ -298,7 +317,7 @@ endif()
 
 if(PYTHON3)
     # arch → (fixture id, gguf filename). Each gets a generate fixture + a gate run.
-    foreach(spec "qwen3moe" "gemma4" "nemotron_h_moe" "inkling2_loop")
+    foreach(spec "qwen3moe" "gemma4" "nemotron_h_moe" "inkling2_loop" "hy_v4_flash")
         set(_model "${CMAKE_CURRENT_BINARY_DIR}/tiny-moe-${spec}.gguf")
         set(_fixture "TINY_MOE_MODEL_${spec}")
 
@@ -325,6 +344,16 @@ if(PYTHON3)
     add_test(NAME compute_reservation COMMAND bmoe_compute_reservation_test
              "${CMAKE_CURRENT_BINARY_DIR}/tiny-moe-qwen3moe.gguf")
     set_tests_properties(compute_reservation PROPERTIES FIXTURES_REQUIRED TINY_MOE_MODEL_qwen3moe)
+    # A draft model for the qwen3moe fixture, and the session that drafts with it.
+    set(_drafter "${CMAKE_CURRENT_BINARY_DIR}/tiny-moe-drafter.gguf")
+    add_test(
+        NAME moe_make_tiny_drafter
+        COMMAND ${PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/make-tiny-moe.py --arch dflash --out ${_drafter}
+    )
+    set_tests_properties(moe_make_tiny_drafter PROPERTIES FIXTURES_SETUP TINY_MOE_DRAFTER)
+    add_test(NAME drafter_session COMMAND bmoe_drafter_session_test
+             "${CMAKE_CURRENT_BINARY_DIR}/tiny-moe-qwen3moe.gguf" ${_drafter})
+    set_tests_properties(drafter_session PROPERTIES FIXTURES_REQUIRED "TINY_MOE_MODEL_qwen3moe;TINY_MOE_DRAFTER")
 
     if(TARGET bmoe_startup_pin_fit_test)
         add_test(NAME startup_pin_fit COMMAND bmoe_startup_pin_fit_test
@@ -356,6 +385,8 @@ endif()
 # device — which is the point: rules meant to hold on hardware we do not own are checked here.
 add_executable(bmoe_planner_test planner_test.cpp)
 target_link_libraries(bmoe_planner_test PRIVATE bmoe_core)
+# The draft model's load parameters (draft_driver.h) follow the plan's draft home.
+target_include_directories(bmoe_planner_test PRIVATE ${CMAKE_SOURCE_DIR}/core/src/engine)
 # The planner's tests are one long main() whose locals (hundreds of whole plans) share one stack frame
 # on a compiler that does not overlap disjoint scopes: past the 1 MiB a Windows executable gets by
 # default it faults on entry, before a line is printed. The size every other platform here gives a
@@ -382,12 +413,31 @@ endif()
 if(GGML_OPENCL AND BMOE_OPENCL_INCLUDE)
     target_compile_definitions(bmoe_memory_topology_test PRIVATE BMOE_HAVE_OPENCL_MEMORY_PROBE=1)
 endif()
+if(GGML_VULKAN AND BMOE_VULKAN_INCLUDE)
+    target_compile_definitions(bmoe_memory_topology_test PRIVATE BMOE_HAVE_VULKAN_MEMORY_PROBE=1)
+endif()
 add_test(NAME memory_topology COMMAND bmoe_memory_topology_test)
 
 # The cache brake's policy, replayed on measured per-token compute traces.
+# The plan's reading of available memory, taken once it stops rising: scripted readings, no clock.
+add_executable(bmoe_memory_settle_test memory_settle_test.cpp)
+target_link_libraries(bmoe_memory_settle_test PRIVATE bmoe_core)
+target_include_directories(bmoe_memory_settle_test PRIVATE ${CMAKE_SOURCE_DIR}/core/src/io)
+add_test(NAME memory_settle COMMAND bmoe_memory_settle_test)
+
 add_executable(bmoe_cache_brake_test cache_brake_test.cpp)
 target_link_libraries(bmoe_cache_brake_test PRIVATE bmoe_core)
 add_test(NAME cache_brake COMMAND bmoe_cache_brake_test)
+
+# The order a refused context is asked for again: pure policy, no llama.cpp.
+add_executable(bmoe_context_fallback_test context_fallback_test.cpp)
+target_link_libraries(bmoe_context_fallback_test PRIVATE bmoe_core)
+add_test(NAME context_fallback COMMAND bmoe_context_fallback_test)
+
+# Every native placement borrows the same open's cancellation flag; no model or backend needed.
+add_executable(bmoe_opening_stop_test opening_stop_test.cpp)
+target_include_directories(bmoe_opening_stop_test PRIVATE ${CMAKE_SOURCE_DIR}/core/include)
+add_test(NAME opening_stop COMMAND bmoe_opening_stop_test)
 
 # The knob trial's A/B policy (core/src/engine/knob_trial.h) on synthetic decode steps - noise, a real
 # win, a tie inside the margin, drift, an outlier window, the cache settling - and the record its

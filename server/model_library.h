@@ -91,6 +91,9 @@ public:
     // folder (model_files.h: projector_for); "" when none does. What a load uses when {mmproj} is
     // not set by hand, and what the listing shows as the model's `projector`.
     std::string projector_for(const std::string & path);
+    // The draft model paired with the model at `path`, from the headers of its folder
+    // (model_files.h: drafter_for); "" when none is.
+    std::string drafter_for(const std::string & path);
 
     // Add (or replace, by id) an entry the server built, and keep it. "" when kept; otherwise
     // why it was not.
@@ -113,11 +116,16 @@ public:
     // stopped download's bytes back. Only names the entry lists, only in the models folder (never a
     // scan directory), and never while it downloads. status 0 when done, with the bytes freed.
     DownloadRefusal delete_partial(const std::string & id, uint64_t & freed);
-    // Delete a model from the models folder, named as the listing names it (`folder/name` or
-    // `name`; model_delete.h): every file of a split set, never a scan directory's, never the model
-    // `loaded` (the session's file, "" when none), never a file a running download is writing.
-    // status 0 when done, with the bytes freed.
-    DownloadRefusal delete_model(const std::string & rel, const std::string & loaded, uint64_t & freed);
+    // Delete a model, named as the listing names it (`folder/name` or `name`; model_delete.h) under
+    // `root`: "" for the models folder, else the listing's `dir` of a folder among `deletable`
+    // (the caller's say: the folders the person added, never those the launch named). Every file of
+    // a split set, never the model `loaded` (the session's file, "" when none), never a file a
+    // running download is writing. status 0 when done, with the bytes freed.
+    DownloadRefusal delete_model(const std::string & rel,
+                                 const std::string & root,
+                                 const std::vector<std::string> & deletable,
+                                 const std::string & loaded,
+                                 uint64_t & freed);
 
 private:
     struct Job {

@@ -64,7 +64,17 @@ struct GgufHeaderFacts {
     int n_block = 0;
     int n_nextn = 0;
     bool reads_target = false;
-    std::string name; // `general.name`: the base model, shared by the files of one conversion
+    int n_target_layers = 0;   // how many of the target's layers it reads (`<arch>.target_layers`)
+    int target_layer_max = -1; // the deepest of them, -1 where it names none
+    int n_embd = 0;            // `<arch>.embedding_length`
+    int n_vocab = 0;           // the tokenizer's token count, 0 without one
+    uint64_t vocab_hash = 0;   // its model and every token's text, hashed (gguf_offsets.h)
+    std::string name;          // `general.name`: the base model, shared by the files of one conversion
+    // The split keys gguf-split writes into every file of a set: this file's place in it (0-based),
+    // the set's file count and its tensor count. -1 / 0 / 0 outside a split.
+    int split_no = -1;
+    int split_count = 0;
+    int split_tensors = 0;
     bool ok = false;
 };
 GgufHeaderFacts probe_gguf_header(const char * model_path);
@@ -76,6 +86,15 @@ GgufHeaderFacts probe_gguf_header(const char * model_path);
 // another machine keeps it, and two fine-tunes of one base, which share every shape and most of a
 // header, do not share their tensor bytes. A few MiB read; "" when the file cannot be read.
 std::string model_fingerprint(const char * model_path);
+
+// Every question about a device that needs the device itself, asked of every backend the same way and
+// in the same order: open it (ggml_backend_dev_init), then ask its own API about its memory (whether
+// it is the host's, and the heaps it calls its own), then its buffer types (the largest buffer it
+// allocates, whether it offers a host buffer), then close it. probe_hardware asks nothing of this
+// kind: what is safe to ask a backend before it is opened differs from backend to backend, so
+// nothing is asked before. A device that will not open is marked unusable. Runs on the devices
+// probed here (ComputeDevice::probe_here), and first in a probe child (probe_one_device).
+void probe_device_memory(HardwareProfile & hw);
 
 // Ask every registered device whether it can execute THIS model's expert matmul on THIS model's
 // quantized layout, and whether placing such a weight there would need a repack. Asking the backend
@@ -201,7 +220,7 @@ using DeviceProbeRunner = std::function<bool(const std::string & device, std::st
 void probe_devices_isolated(HardwareProfile & hw, const DeviceProbeRunner & run);
 
 // The child's side. Backends must be registered and llama_backend_init() called first, as for the
-// probes it runs. False when the device is not there to probe.
+// probes it runs. False when the device is not there to probe, or will not open.
 bool probe_one_device(const char * model_path, const std::string & device, std::string & facts);
 
 // A device's measured facts as one line of text, and back. The name is not carried: the caller
@@ -257,7 +276,11 @@ void probe_storage(HardwareProfile & hw, const char * model_path, uint64_t slice
 // (RunConfig::cache_type_k / _v): the KV it projects is the one the run will allocate.
 //
 // `devices`, where the plan chose among backends of one card (bmoe/backend_choice.h), is the list the
-// fitter places on; empty lets it see every device, as llama.cpp would.
+// fitter places on; empty lets it see every device, as llama.cpp would. `host_only` (a run on the
+// cores alone) hands it none: the fit is then the host's, and no device the run leaves out is asked.
+//
+// Where a device the fitter may place a layer on cannot write the KV cache's rows in its types, the
+// cache is fitted on the host (offload_kqv off), as the session opens it, and the outcome says so.
 //
 // `spec`, where it drafts with an MTP head, adds the draft context to the fit as the second model
 // that shares the devices (llama.cpp's common_fit_extra_model): it reserves its own state and
@@ -270,6 +293,7 @@ Placement probe_placement(const char * model_path,
                           KvCacheType type_k = KvCacheType::F16,
                           KvCacheType type_v = KvCacheType::F16,
                           const std::vector<std::string> & devices = {},
-                          const SpecConfig * spec = nullptr);
+                          const SpecConfig * spec = nullptr,
+                          bool host_only = false);
 
 } // namespace bmoe

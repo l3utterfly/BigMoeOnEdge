@@ -13,6 +13,8 @@
 #include "bmoe/measured_knobs.h"
 #include "bmoe/version.h"
 #include "../metrics/memory_snapshot.h"
+#include "../io/memory_settle.h"
+#include "../io/platform_io.h"
 
 #include "../engine/llama_log.h"
 
@@ -21,10 +23,22 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <thread>
 
 namespace bmoe {
 
 namespace {
+
+// The verify widths a draft may run at, for the routing record to be replayed at (draft pricing): the
+// plan's two widths, and the run's own where it names one.
+std::vector<uint32_t> draft_verify_widths(const RunConfig & cfg) {
+    const PlannerPolicy pol = PlannerPolicy::defaults();
+    std::vector<uint32_t> w = {(uint32_t) (1 + pol.draft_tokens), (uint32_t) (1 + pol.draft_tokens_wide)};
+    const uint32_t typed = (uint32_t) (1 + std::max(0, cfg.spec.draft_max));
+    if (std::find(w.begin(), w.end(), typed) == w.end()) w.push_back(typed);
+    std::sort(w.begin(), w.end());
+    return w;
+}
 
 // The capacity fitter's placement of the facts' model at `width` tokens wide, asked of the fitter the
 // first time and kept with the facts (AutoPlan::placement_at_width). `snapshot` names the memory
@@ -43,7 +57,8 @@ const Placement & fitted_at(
     if (at == facts.placement_at_width.end()) {
         at = facts.placement_at_width
                  .emplace(key, probe_placement(cfg.model_path.c_str(), model, facts.hw, (uint32_t) cfg.n_ctx, width,
-                                               cfg.cache_type_k, cfg.cache_type_v, facts.backends, &cfg.spec))
+                                               cfg.cache_type_k, cfg.cache_type_v, facts.backends, &cfg.spec,
+                                               facts.fit_host_only))
                  .first;
         detail::log_memory_snapshot(snapshot);
     }
@@ -68,6 +83,7 @@ Plan plan_layout(const AutoPlan & facts, const RunConfig & cfg, const PlanReques
     // PlannerPolicy::ubatch_max_device, no wider than the probed default, and one short of room at
     // its share of the probed width.
     const uint32_t width = (uint32_t) plan.config.n_ubatch;
+    // dt:plan.layout.narrow
     if (!req.is_pinned("ubatch") && placement.fitted && !placement.shared_memory_placement &&
         (placement.n_gpu_layers != 0 || placement.device_compute_per_token > 0) && width > 0 &&
         width < placement.compute_width) {
@@ -83,13 +99,18 @@ Plan plan_layout(const AutoPlan & facts, const RunConfig & cfg, const PlanReques
             plan = plan_run(narrow, hw, model, at_width, req);
             // Narrowed again on the new placement: that decision stands, it is the narrower one. So does
             // a width trial the first plan set, and the narrow width its requests are recorded against:
-            // the second sees its narrow width as the full one.
+            // the second sees its narrow width as the full one. Where the second armed a side of its own
+            // that is timed before the width's (the device tier's), or that it already settled against
+            // (a shared-memory device, a draft), the width's waits; the experts' copy yields to it
+            // (one_trial_a_load, which settles the plan this sequence hands over).
             if (plan.config.n_ubatch == (int) width) {
                 for (Decision & d : plan.decisions)
                     if (d.knob == "ubatch" && !kept.knob.empty()) d = kept;
-                if ((trial.width_side >= 0 || trial.width_narrow > 0) && plan.config.trial.device_tier < 0) {
-                    plan.config.trial.width_side = trial.width_side;
-                    plan.config.trial.width_narrow = trial.width_narrow;
+                KnobTrialConfig & now = plan.config.trial;
+                if ((trial.width_side >= 0 || trial.width_narrow > 0) && now.device_tier < 0 &&
+                    now.shared_device_side < 0 && now.spec_side < 0) {
+                    now.width_side = trial.width_side;
+                    now.width_narrow = trial.width_narrow;
                 }
             }
         }
@@ -111,6 +132,7 @@ Plan plan_layout(const AutoPlan & facts, const RunConfig & cfg, const PlanReques
     // whole at 4096 (decode 133.6 -> 147.3 tok/s, a 4.6k prefill 5277 -> 6190). The search stops where
     // a halving moves no layer's experts onto the device: a model that does not come closer to
     // fitting will not fit narrower, and each width is one fitter call (kept with the facts).
+    // dt:plan.layout.whole
     else if (!req.is_pinned("ubatch") && placement.fitted && !placement.shared_memory_placement &&
              placement.n_gpu_layers != 0 && !placement.host_expert_layers.empty() &&
              (plan.config.n_ubatch == 0 || (uint32_t) plan.config.n_ubatch >= placement.compute_width)) {
@@ -143,6 +165,51 @@ Plan plan_layout(const AutoPlan & facts, const RunConfig & cfg, const PlanReques
                                "which serves every expert from device memory and computes a prompt without "
                                "gathering experts into a cache. " +
                                flag_spelling("ubatch") + " sets it by hand";
+                }
+        }
+    }
+    // A draft the rules armed (choose_spec) opens beside a target the fitter placed without it: its
+    // block, its context and the rows of the target's hidden states it reads were in no figure the
+    // placement and the host's ledger were made from. Placed again with the draft armed, as a draft
+    // typed for the run is placed, the fitter gives it room on every device and the rules charge it
+    // wherever the memory is (a card's cache, a model held whole, memory the host shares). On a rented
+    // 16 GB card a cache sized without the head's whole block left no room for a long prompt's matmul.
+    // The draft and its trial stay the first plan's: the second only places them. A draft the fitter
+    // cannot place beside the target is not armed.
+    // dt:plan.layout.draft
+    if (!cfg.spec.enabled() && plan.config.spec.enabled() && placement.fitted) {
+        RunConfig armed = cfg;
+        armed.spec = plan.config.spec;
+        armed.n_ubatch = plan.config.n_ubatch;
+        const uint32_t at_width = plan.config.n_ubatch > 0 ? (uint32_t) plan.config.n_ubatch : placement.compute_width;
+        const Placement & with = fitted_at(facts, armed, model, at_width, "auto-probe-draft");
+        std::vector<Decision> spec_decisions;
+        for (const Decision & d : plan.decisions)
+            if (d.knob == "spec" || d.knob == "draft" || d.knob == "drafter-on-devices") spec_decisions.push_back(d);
+        if (with.fitted) {
+            Plan q = plan_run(armed, hw, model, with, req);
+            q.config.spec = plan.config.spec;
+            q.config.trial = plan.config.trial;
+            for (const Decision & d : spec_decisions) {
+                bool have = false;
+                for (Decision & x : q.decisions)
+                    if (x.knob == d.knob) {
+                        x = d;
+                        have = true;
+                    }
+                if (!have) q.decisions.push_back(d);
+            }
+            plan = std::move(q);
+        } else {
+            plan.config.spec = cfg.spec;
+            plan.config.trial.spec_side = -1;
+            for (Decision & d : plan.decisions)
+                if (d.knob == "spec") {
+                    d.value = "none";
+                    d.source = Source::Derived;
+                    d.brief = "No draft: the capacity fitter cannot place one beside the model here.";
+                    d.reason = "placed again with the draft armed, the capacity fitter found no placement for "
+                               "the model and the draft together";
                 }
         }
     }
@@ -181,12 +248,14 @@ void restate(
 Plan give_way(
     const AutoPlan & facts, const RunConfig & cfg, const PlanRequest & req, const ModelProfile & model, Plan plan) {
     const uint64_t cycle = plan.token_cycle_bytes;
+    // dt:plan.give-way
     if (plan.streaming_declined || !plan.config.moe.enabled || cycle == 0 || plan.cache_budget_bytes >= cycle)
         return plan;
     const auto clears = [&](const Plan & q) { return !q.streaming_declined && q.cache_budget_bytes >= cycle; };
     const auto mib = [](uint64_t b) { return std::to_string(b >> 20); };
     RunConfig base = cfg;
     const int kept = cfg.ctx_checkpoints;
+    // dt:plan.give-way.checkpoints
     if (!req.is_pinned("ctx-checkpoints") && cfg.chatml && kept > 1) {
         for (int n = kept / 2; n >= 1; n /= 2) {
             base.ctx_checkpoints = n;
@@ -208,13 +277,15 @@ Plan give_way(
     const uint32_t floor =
         std::max<uint32_t>(PlannerPolicy::defaults().ctx_min_auto, (uint32_t) RunConfig::ctx_for_clients);
     const int given = cfg.n_ctx;
+    // dt:plan.give-way.ctx
     if (req.is_pinned("ctx-size") || given / 2 < (int) floor) return plan;
     for (uint32_t n_ctx = (uint32_t) given / 2; n_ctx >= floor; n_ctx /= 2) {
         RunConfig shorter = base;
         shorter.n_ctx = (int) n_ctx;
         AutoPlan at = facts;
-        at.placement = probe_placement(cfg.model_path.c_str(), model, facts.hw, n_ctx, (uint32_t) shorter.graph_width(),
-                                       cfg.cache_type_k, cfg.cache_type_v, facts.backends, &cfg.spec);
+        at.placement =
+            probe_placement(cfg.model_path.c_str(), model, facts.hw, n_ctx, (uint32_t) shorter.graph_width(),
+                            cfg.cache_type_k, cfg.cache_type_v, facts.backends, &cfg.spec, facts.fit_host_only);
         detail::log_memory_snapshot("auto-probe-context");
         if (!at.placement.fitted && facts.placement.fitted) break;
         Plan q = plan_layout(at, shorter, req, model);
@@ -238,7 +309,27 @@ Plan give_way(
 }
 
 Plan plan_on_facts(const AutoPlan & facts, const RunConfig & cfg, const PlanRequest & req, const ModelProfile & model) {
-    return give_way(facts, cfg, req, model, plan_layout(facts, cfg, req, model));
+    // A draft model named without spec=drafter is the one the front-end paired with this model
+    // (ModelProfile::drafter): a side of the draft decision, not a draft the run makes. The plan names
+    // it again only where it arms it, so the configuration it starts from carries none.
+    // dt:plan.facts.drafter
+    // An MTP head's file named without spec=mtp is paired the same way (ModelProfile::mtp_head_file).
+    // dt:plan.facts.head-file
+    const bool paired_drafter = !cfg.spec.drafter_file.empty() && !cfg.spec.is_drafter();
+    const bool paired_head = !cfg.spec.mtp_head.empty() && !cfg.spec.is_mtp();
+    if (paired_drafter || paired_head) {
+        RunConfig unpaired = cfg;
+        if (paired_drafter) unpaired.spec.drafter_file.clear();
+        if (paired_head) unpaired.spec.mtp_head.clear();
+        Plan p = give_way(facts, unpaired, req, model, plan_layout(facts, unpaired, req, model));
+        one_trial_a_load(p.config);
+        return p;
+    }
+    // Planned more than once (a narrower graph or a draft placed again, a context given way), with sides
+    // carried from one plan into the next: what the load gets times one.
+    Plan p = give_way(facts, cfg, req, model, plan_layout(facts, cfg, req, model));
+    one_trial_a_load(p.config);
+    return p;
 }
 
 } // namespace
@@ -256,14 +347,41 @@ AutoPlan probe_and_plan(const RunConfig & cfg, const PlanRequest & req, const Au
                        std::chrono::duration<double>(now - t_step).count());
         t_step = now;
     };
-    const auto starting = [&] {
+    // dt:plan.facts.stop
+    // A measurement a person stopped stops asking the machine. Asked between two stages rather than
+    // inside one: the stage that was running has ended, and nothing is left half-read. The plan it
+    // returns declined and says why, which is the shape a caller already handles for a machine that
+    // cannot be read. The caller must not continue an auto-load with a cancelled measurement.
+    const auto stopped = [&] {
+        if (!opt.stop || !opt.stop->load(std::memory_order_relaxed)) return false;
+        // A refusal is still a plan: the config it carries stays runnable, unchanged from the request,
+        // and the reason stops a caller concluding the engine is broken. A stopped measurement decided
+        // nothing, so every knob keeps the value it was given.
+        r.plan = Plan{};
+        r.plan.config = cfg;
+        r.plan.streaming_declined = true;
+        r.plan.decline_reason = "the measurement was stopped";
+        return true;
+    };
+    const auto starting = [&]() -> bool {
         took();
         if (opt.on_step && step < k_plan_step_count) opt.on_step(k_plan_steps[step], step, k_plan_step_count);
         ++step;
+        return !stopped();
     };
 
+    // Every figure below is read once memory has stopped coming back (io/memory_settle.h): a plan made
+    // while a process that just ended, or a driver freeing a device's buffers, is still returning
+    // memory sizes the run to the part that has arrived.
+    const SettledReading avail = settle_available(
+        [] { return pio::mem_available_bytes(); },
+        [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }, pio::mem_total_bytes());
+    if (avail.settled > avail.first)
+        log_printf(LogLevel::Info, "plan: available memory rose from %llu to %llu MiB in %.1f s before the probes%s",
+                   (unsigned long long) (avail.first >> 20), (unsigned long long) (avail.settled >> 20),
+                   avail.waited_ms / 1000.0, avail.capped ? ", and was still rising" : "");
     detail::log_memory_snapshot("auto-probe-begin");
-    starting(); // devices
+    if (!starting()) return r; // devices
     register_backends();
     // The probes load the model too; asked for, their DEBUG lines are wanted as much as the run's.
     detail::set_llama_log_debug(cfg.llama_debug_log);
@@ -275,15 +393,35 @@ AutoPlan probe_and_plan(const RunConfig & cfg, const PlanRequest & req, const Au
     // comes back is that device's facts, or the reason it has none; the probes below then leave it
     // alone either way. Where a second process cannot be started the runner is empty and they run
     // here.
+    // dt:plan.facts.isolated
     if (opt.isolated_probe_args)
         probe_devices_isolated(r.hw, self_process_runner(opt.isolated_probe_args, opt.isolated_probe_seconds));
-    starting(); // model
+    if (!starting()) return r; // model
     r.model = probe_model(path, probe_engine_layers(path));
-    // The head of a file of its own is a file like the model: its size is what placing it costs.
-    if (!cfg.spec.mtp_head.empty()) {
+    // A draft file (the head's, or a drafter) is a file like the model: its size is what placing it costs.
+    if (cfg.spec.has_draft_file()) {
         std::error_code ec;
-        const auto head_size = std::filesystem::file_size(cfg.spec.mtp_head, ec);
-        if (!ec) r.model.mtp_head_bytes = (uint64_t) head_size;
+        const auto draft_size = std::filesystem::file_size(cfg.spec.draft_file(), ec);
+        if (!ec) r.model.draft_file_bytes = (uint64_t) draft_size;
+    }
+    // A draft model the run names, drafting or paired: what its header says it costs beside the model,
+    // its blocks and the model's layers whose input it reads (draft_device_bytes).
+    if (!cfg.spec.drafter_file.empty()) {
+        const GgufHeaderFacts h = probe_gguf_header(cfg.spec.drafter_file.c_str());
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(cfg.spec.drafter_file, ec);
+        if (h.ok && h.reads_target) {
+            r.model.drafter.path = cfg.spec.drafter_file;
+            r.model.drafter.bytes = ec ? 0 : (uint64_t) size;
+            r.model.drafter.n_block = (uint32_t) std::max(0, h.n_block);
+            r.model.drafter.target_layers = (uint32_t) std::max(0, h.n_target_layers);
+        }
+    }
+    // An MTP head's file paired with the model: its size is what placing it costs, should the plan arm it.
+    if (!cfg.spec.mtp_head.empty() && !cfg.spec.is_mtp()) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(cfg.spec.mtp_head, ec);
+        if (!ec) r.model.mtp_head_file = {cfg.spec.mtp_head, (uint64_t) size};
     }
     // The projector the same: held whole for the run, so its size is what it costs where it goes.
     if (!cfg.mmproj.empty()) {
@@ -292,51 +430,62 @@ AutoPlan probe_and_plan(const RunConfig & cfg, const PlanRequest & req, const Au
         if (!ec) r.model.projector_bytes = (uint64_t) proj_size;
     }
     // The model's own routing, from an earlier run the front-end kept: what its cache will hit.
+    // dt:plan.facts.routing
     if (opt.routing)
         attach_routing(r.model, *opt.routing,
                        cfg.n_expert_used > 0 ? (uint32_t) cfg.n_expert_used : r.model.n_expert_used,
-                       cfg.moe.cache_freq_half_life);
+                       cfg.moe.cache_freq_half_life, draft_verify_widths(cfg));
     // What an earlier load measured about the lossless knobs, when it was this machine and engine.
     if (opt.knobs)
+        // dt:plan.facts.knobs
         if (const MeasuredKnobs * k = find_measured_knobs(*opt.knobs, hardware_fingerprint(r.hw), version()))
             r.model.knobs = *k;
+    probe_device_memory(r.hw);
     probe_device_support(r.hw, r.model);
     detail::log_memory_snapshot("auto-device-support");
     llama_backend_init();
-    starting(); // compute
+    if (!starting()) return r; // compute
     probe_bandwidth(r.hw, r.model);
     detail::log_memory_snapshot("auto-bandwidth");
     // Only route-ahead reads this fact, and route-ahead arms only when the caller sets it, so a plan
     // without it does not pay the timing or the working set.
+    // dt:plan.facts.gate
     if (cfg.moe.route_ahead > 0) probe_gate_gemv(r.hw, r.model);
     probe_device_costs(r.hw, r.model);
     detail::log_memory_snapshot("auto-device-costs");
-    starting(); // storage
+    if (!starting()) return r; // storage
     // Where the expert reads land, which on a split model is not the file the caller named.
+    // dt:plan.facts.storage
     if (opt.probe_io)
         probe_storage(r.hw, r.model.expert_file.empty() ? path : r.model.expert_file.c_str(),
                       r.model.expert_slice_bytes);
     detail::log_memory_snapshot("auto-storage");
     // What the run must at least hold: the dense set and the cache FLOOR the engine will enforce,
     // which is the larger of one token cycle and the generic guard - not one token cycle alone.
-    starting(); // memory
+    if (!starting()) return r; // memory
     const uint64_t guard = (uint64_t) MoeStreamConfig::cache_min_mb << 20;
     probe_headroom(r.hw, opt.probe_mem, r.model.dense_bytes + (std::max)(r.model.token_cycle_bytes, guard));
     detail::log_memory_snapshot("auto-headroom");
-    starting(); // placement
+    if (!starting()) return r; // placement
     // The fitter places on the backends the plan will choose, one per card, or on the caller's list:
     // left empty there, it would place on llama.cpp's default list and the split would name devices
     // the caller left out.
+    // dt:plan.facts.backends
     const BackendChoice backends = req.is_pinned("device-list") || req.is_pinned("devices")
                                        ? BackendChoice{}
                                        : choose_backends(r.hw, (double) PlannerPolicy::defaults().min_backend_win);
-    const std::vector<std::string> & fitter_devices = req.is_pinned("device-list") ? cfg.device_list : backends.keep;
+    // Devices named in "Writing the answer" are a list as much as the list's own row is.
+    const bool listed = req.is_pinned("device-list") ||
+                        (req.is_pinned("devices") && cfg.device_use == DeviceUse::All && !cfg.device_list.empty());
+    const std::vector<std::string> & fitter_devices = listed ? cfg.device_list : backends.keep;
+    r.fit_host_only = req.is_pinned("devices") && cfg.device_use == DeviceUse::CpuOnly;
     r.placement = probe_placement(path, r.model, r.hw, (uint32_t) cfg.n_ctx, (uint32_t) cfg.graph_width(),
-                                  cfg.cache_type_k, cfg.cache_type_v, fitter_devices, &cfg.spec);
+                                  cfg.cache_type_k, cfg.cache_type_v, fitter_devices, &cfg.spec, r.fit_host_only);
     r.backends = fitter_devices;
     detail::log_memory_snapshot("auto-probe-end");
-    starting(); // rules
+    if (!starting()) return r; // rules
     r.plan = plan_on_facts(r, cfg, req, r.model);
+    stopped(); // also discard a result cancelled while the rules or their re-fits ran
     took();
     return r;
 }

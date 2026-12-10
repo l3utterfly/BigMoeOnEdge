@@ -85,6 +85,8 @@
     <dt>{t('figure.speed')}</dt><dd>{t('figure.speed.hint')}</dd>
     <dt>{t('figure.cache')}</dt><dd>{t('figure.cache.hint')}</dd>
     <dt>{t('figure.disk')}</dt><dd>{t('figure.disk.hint')}</dd>
+    <dt>{t('done.cacheSize')}</dt><dd>{t('done.cacheSize.hint')}</dd>
+    <dt>{t('done.rereads')}</dt><dd>{t('done.rereads.hint')}</dd>
     {#each ['compute', 'mgmt', 'other'] as k (k)}<dt>{t(`metrics.split.${k}`)}</dt><dd>{t(`metrics.split.${k}.hint`)}</dd>{/each}
   </dl>
 </details>
@@ -168,14 +170,16 @@
     display: block;
     height: 100%;
   }
+  /* The machine's roles keep their colours: computing is compute's, waiting on the disk is
+     storage's; the cache's own bookkeeping and the unclaimed rest have no role. */
   .compute {
-    background: var(--accent);
+    background: var(--series-3);
   }
   .disk {
-    background: var(--warn);
+    background: var(--series-1);
   }
   .mgmt {
-    background: var(--ok);
+    background: var(--series-5);
   }
   .other {
     background: var(--line-strong);

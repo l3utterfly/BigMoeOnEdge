@@ -6,7 +6,7 @@ import SwiftUI
 /// runs or fetches, so text that talks the model into writing HTML or an image sends nothing
 /// anywhere: raw HTML is shown as the text it is, the image providers MarkdownUI is built with load
 /// nothing (app/MarkdownUI/NoNetworkImageProviders.swift), and a link goes where it says once the
-/// person taps it.
+/// person taps it. Every code block carries its own Copy, as in the web UI.
 struct AnswerMarkdown: View {
     let source: String
 
@@ -18,21 +18,22 @@ struct AnswerMarkdown: View {
 }
 
 extension MarkdownUI.Theme {
-    /// docs/design.md in MarkdownUI's terms: Hanken Grotesk at the chat's 16 points, JetBrains Mono
-    /// for code on the second surface, headings in Hanken Grotesk Bold at the sizes the transcript used before, rules
-    /// and table borders in the line token.
+    /// docs/design.md in MarkdownUI's terms: the text face at the chat's 16 points, the mono face
+    /// for code on the code ground, headings in the display face at the sizes the transcript used
+    /// before, rules and table borders in the line token.
     static let answer = Theme()
         .text {
-            FontFamily(.custom(Typeface.ui))
+            FontFamily(.custom(Typeface.text))
             FontSize(16)
             ForegroundColor(Palette.text)
         }
         .code {
             FontFamily(.custom(Typeface.mono))
             FontSize(.em(0.875))
-            BackgroundColor(Palette.surface2)
+            BackgroundColor(Palette.codeBg)
         }
-        .strong { FontWeight(.semibold) }
+        .strong { FontWeight(.bold) }
+        .emphasis { FontStyle(.italic) }
         .link {
             ForegroundColor(Palette.accentInk)
             UnderlineStyle(.single)
@@ -61,19 +62,8 @@ extension MarkdownUI.Theme {
                 .markdownMargin(top: 0, bottom: Grid.m)
         }
         .codeBlock { configuration in
-            // A code line is never wrapped: it scrolls, as it does in an editor.
-            ScrollView(.horizontal, showsIndicators: false) {
-                configuration.label
-                    .fixedSize(horizontal: false, vertical: true)
-                    .relativeLineSpacing(.em(0.2))
-                    .markdownTextStyle {
-                        FontFamily(.custom(Typeface.mono))
-                        FontSize(.em(0.875))
-                    }
-                    .padding(12)
-            }
-            .background(RoundedRectangle(cornerRadius: Grid.radius, style: .continuous).fill(Palette.surface2))
-            .markdownMargin(top: 0, bottom: Grid.m)
+            CodeBlockView(configuration: configuration)
+                .markdownMargin(top: 0, bottom: Grid.m)
         }
         .table { configuration in
             // A table wider than the transcript scrolls sideways rather than squeezing its columns
@@ -89,7 +79,7 @@ extension MarkdownUI.Theme {
         .tableCell { configuration in
             configuration.label
                 .markdownTextStyle {
-                    if configuration.row == 0 { FontWeight(.semibold) }
+                    if configuration.row == 0 { FontWeight(.bold) }
                     BackgroundColor(nil)
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -106,8 +96,51 @@ extension MarkdownUI.Theme {
             .relativeLineSpacing(.em(0.125))
             .markdownMargin(top: Grid.s, bottom: Grid.s)
             .markdownTextStyle {
-                FontWeight(.bold)
+                FontFamily(.custom(Typeface.display))
                 FontSize(.em(scale))
             }
+    }
+}
+
+/// A code block under a bar with the language the model named and Copy, the web UI's code block: the
+/// button sits above the code, so a long block is copied without scrolling to its end, and it copies
+/// the code alone, not the fence around it.
+private struct CodeBlockView: View {
+    let configuration: CodeBlockConfiguration
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(configuration.language ?? "")
+                    .font(.mono(12)).foregroundStyle(Palette.muted)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = configuration.content
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                } label: {
+                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .font(.ui(13, weight: .medium)).foregroundStyle(Palette.muted).buttonStyle(.borderless)
+                .accessibilityLabel("Copy code")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            Rectangle().fill(Palette.line).frame(height: Grid.line)
+            // A code line is never wrapped: it scrolls, as it does in an editor.
+            ScrollView(.horizontal, showsIndicators: false) {
+                configuration.label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .relativeLineSpacing(.em(0.2))
+                    .markdownTextStyle {
+                        FontFamily(.custom(Typeface.mono))
+                        FontSize(.em(0.875))
+                    }
+                    .padding(12)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: Grid.small, style: .continuous).fill(Palette.codeBg))
+        .overlay(RoundedRectangle(cornerRadius: Grid.small, style: .continuous).stroke(Palette.line, lineWidth: Grid.line))
     }
 }

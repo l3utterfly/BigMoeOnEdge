@@ -75,6 +75,15 @@ const char * kv_cache_type_name(KvCacheType t) {
     return "f16";
 }
 
+bool reasoning_effort_off(const std::string & effort) {
+    return effort == "none" || effort == "off";
+}
+
+bool think_with_effort(bool think, const std::string & effort) {
+    if (effort.empty()) return think;
+    return !reasoning_effort_off(effort);
+}
+
 ValidationResult validate(const RunConfig & cfg) {
     ValidationResult r;
     auto fail = [&](std::string msg) {
@@ -84,10 +93,11 @@ ValidationResult validate(const RunConfig & cfg) {
     };
     // The other part of the plan is a configuration like any, and the one the session may end on: it
     // is the same model, it names no part of its own, and it holds up by itself.
+    // dt:cfg.validate
     if (cfg.fallback) {
-        if (cfg.trial.answer_device.empty())
-            return fail("a fallback configuration is what a load reopens with where {trial-device-answer} does not "
-                        "keep the model on its device: it needs a device named there");
+        if (cfg.n_gpu_layers == 0 || cfg.device_split.empty())
+            return fail("a fallback configuration is what a load opens where the model cannot serve from the device "
+                        "it was placed on: it needs layers placed on a named device ({gpu-layers}, {device-split})");
         if (cfg.fallback->fallback) return fail("a fallback configuration has no fallback of its own");
         if (cfg.fallback->model_path != cfg.model_path) return fail("a fallback configuration is the same model's");
         const ValidationResult other = validate(*cfg.fallback);
@@ -99,6 +109,9 @@ ValidationResult validate(const RunConfig & cfg) {
     }
     if (cfg.n_predict < 0) {
         return fail("{n-predict} must be 0 (as far as the context goes) or more");
+    }
+    if (cfg.reasoning_budget < RunConfig::reasoning_budget_unlimited) {
+        return fail("{reasoning-budget} must be -1 (no limit), 0 (no reasoning) or a number of tokens");
     }
     if (cfg.n_threads <= 0) {
         return fail("{threads} must be at least 1");
@@ -137,8 +150,33 @@ ValidationResult validate(const RunConfig & cfg) {
     if (cfg.trial.shared_device_side >= 0 && (cfg.trial.device_tier >= 0 || cfg.trial.width_side >= 0))
         return fail("{trial-shared-device} and {trial-device-cache} or {trial-width} each time a load's decode: one at "
                     "a time");
+    if (cfg.trial.spec_side < -1 || cfg.trial.spec_side > KnobTrialConfig::spec_side_drafter)
+        return fail("{trial-spec} is the draft's side a load measures: -1 (none), 0 (no draft), 1 (the model's "
+                    "head) or 2 (a draft model)");
+    if (cfg.trial.spec_side >= 0 &&
+        (cfg.trial.device_tier >= 0 || cfg.trial.width_side >= 0 || cfg.trial.shared_device_side >= 0))
+        return fail("{trial-spec} and {trial-device-cache}, {trial-width} or {trial-shared-device} each time a load's "
+                    "decode: one at a time");
+    if (cfg.trial.spec_side == KnobTrialConfig::spec_side_head && !cfg.spec.is_mtp())
+        return fail("{trial-spec} 1 times the decode with the model's head drafting: it needs {spec=mtp}");
+    if (cfg.trial.spec_side == KnobTrialConfig::spec_side_drafter && !cfg.spec.is_drafter())
+        return fail("{trial-spec} 2 times the decode with a draft model drafting: it needs {spec=drafter}");
+    if (cfg.trial.spec_side == 0 && cfg.spec.enabled())
+        return fail("{trial-spec} 0 times the decode without a draft: it needs {spec} off");
     if (cfg.trial.shared_device_side == 1 && cfg.n_gpu_layers == 0)
         return fail("{trial-shared-device} 1 times the model on a device: it needs {gpu-layers} above 0");
+    if (cfg.trial.staging_side < -1 || cfg.trial.staging_side > 1)
+        return fail("{trial-expert-host-buffer} is the experts' copy's side a load measures: -1 (none), 0 or 1");
+    if (cfg.trial.staging_side >= 0 && (cfg.trial.device_tier >= 0 || cfg.trial.width_side >= 0 ||
+                                        cfg.trial.shared_device_side >= 0 || cfg.trial.spec_side >= 0))
+        return fail("{trial-expert-host-buffer} and {trial-device-cache}, {trial-width}, {trial-shared-device} or "
+                    "{trial-spec} each time a load's decode: one at a time");
+    if (cfg.trial.staging_side >= 0 && cfg.moe.device_cache_mb <= 0)
+        return fail("{trial-expert-host-buffer} times where the device expert cache's misses upload from: it needs "
+                    "{device-cache-mb}");
+    if (cfg.trial.staging_side >= 0 && cfg.trial.staging_side != (cfg.moe.expert_host_buffer.empty() ? 0 : 1))
+        return fail("{trial-expert-host-buffer} names the side this load serves: 1 with {expert-host-buffer}, 0 "
+                    "without");
     // The answer check compares a model held whole in memory on a device with the same file on the
     // cores, and reopens on the cores where they differ: there has to be a device placement to compare,
     // and nothing in the load that only a device placement can carry.
@@ -155,9 +193,12 @@ ValidationResult validate(const RunConfig & cfg) {
         if (cfg.moe.enabled)
             return fail("{trial-device-answer} compares a model held in memory: it does not combine with "
                         "{moe-stream}");
-        if (cfg.moe.device_cache_mb > 0 || !cfg.moe.expert_host_buffer.empty() || cfg.prefill.enabled())
+        // A device cache is compared as the device computes with it: every layer there and its experts
+        // from the cache (the check runs once the cache is armed). The staged host copy and the prefill
+        // device change what the cores' instance would be compared against.
+        if (!cfg.moe.expert_host_buffer.empty() || cfg.prefill.enabled())
             return fail("{trial-device-answer} reopens the model on the cores where the device's answers differ: it "
-                        "does not combine with {device-cache-mb}, {expert-host-buffer} or {prefill-device}");
+                        "does not combine with {expert-host-buffer} or {prefill-device}");
     }
     if (cfg.n_expert_used < 0) {
         return fail("{n-expert-used} cannot be negative (0 keeps the model's own)");
@@ -170,6 +211,9 @@ ValidationResult validate(const RunConfig & cfg) {
         return fail("{device-cache-cpu-share} is a share of the device cache's misses: from 0 to 1");
     if (cfg.moe.device_cache_cpu_share > 0.0f && cfg.moe.device_cache_mb <= 0)
         return fail("{device-cache-cpu-share} splits the misses of a device expert cache: it needs {device-cache-mb}");
+    if (cfg.moe.device_cache_lend && cfg.moe.device_cache_cpu_share > 0.0f)
+        return fail("{device-cache-lend} lends the cache's memory to a prompt, which writes over the zero slots "
+                    "{device-cache-cpu-share} needs: set one of them");
     // The host half reads the experts' host copy as the layer runs; over streamed experts that copy is
     // the streamer's slots, and no gate covers the pair yet (tests/moe_gates.cpp, G25d is resident).
     if (cfg.moe.device_cache_cpu_share > 0.0f && cfg.moe.enabled)
@@ -187,17 +231,39 @@ ValidationResult validate(const RunConfig & cfg) {
             return fail("{top-p} must be above 0 and at most 1");
         }
     }
+    // The penalties act on greedy decoding too, so their ranges hold whatever the temperature. Written
+    // so that NaN fails: it compares false against every bound.
+    {
+        const SamplingConfig & s = cfg.sampling;
+        if (!(s.repeat_penalty >= SamplingConfig::repeat_penalty_min &&
+              s.repeat_penalty <= SamplingConfig::repeat_penalty_max))
+            return fail("{repeat-penalty} must be from 0.001 to 100 (1 is off)");
+        if (!(s.presence_penalty >= -SamplingConfig::penalty_max && s.presence_penalty <= SamplingConfig::penalty_max))
+            return fail("{presence-penalty} must be from -2 to 2 (0 is off)");
+        if (!(s.frequency_penalty >= -SamplingConfig::penalty_max &&
+              s.frequency_penalty <= SamplingConfig::penalty_max))
+            return fail("{frequency-penalty} must be from -2 to 2 (0 is off)");
+        if (s.penalty_last_n < SamplingConfig::penalty_last_n_ctx)
+            return fail("{repeat-last-n} cannot be below -1, the whole context (0 turns the penalties off)");
+    }
 
-    // Verification is exact only because greedy acceptance compares argmax against argmax. Under a
-    // sampling chain the accepted prefix would depend on which draws happened to agree, which is a
-    // different distribution from the one the caller asked for. Rejected rather than silently
-    // ignored: a caller who asked for both was promised something the engine cannot give.
     if (!cfg.spec.mtp_head.empty() && !cfg.spec.is_mtp())
         return fail("{mtp-head} is the head MTP drafts use: it needs {spec=mtp}");
-    if (cfg.spec.enabled() && cfg.sampling.temp > 0.0f) {
-        return fail("{spec} needs greedy decoding ({temp} at 0): a draft is checked against the single most likely "
-                    "token, which is only the answer when nothing is sampled.");
-    }
+    if (!cfg.spec.drafter_file.empty() && !cfg.spec.is_drafter())
+        return fail("{drafter-file} is the draft model {spec=drafter} drafts with: it needs {spec=drafter}");
+    if (cfg.spec.is_drafter() && cfg.spec.drafter_file.empty())
+        return fail("{spec=drafter} needs the draft model's file in {drafter-file}: a drafter is trained for one "
+                    "model and comes in a file of its own.");
+    if (cfg.spec.drafter_on_devices && !cfg.spec.is_drafter())
+        return fail("{drafter-on-devices} places the draft model of {spec=drafter}: it needs {spec=drafter}");
+    if (!cfg.spec.draft_device.empty() && !cfg.spec.draft_file_on_devices())
+        return fail("{draft-device} names the device a draft file is loaded on: it needs {drafter-on-devices} or "
+                    "{mtp-head-on-devices}");
+    // Speculation runs under any {temp} and penalty: a draft is checked against the token the
+    // unspeculated run would emit at that position, the argmax greedily, otherwise a draw from the same
+    // chain, drawn once per emitted token (Session's accept()), so the distribution is the caller's
+    // either way.
+    //
     // The floor is 1 (draft one token, verify two positions); at 0 there is nothing to verify and
     // the loop degenerates into plain decode with the speculative scaffolding attached. The ceiling
     // is an evidence boundary, not a physical one — see SpecConfig::draft_max.
@@ -207,15 +273,17 @@ ValidationResult validate(const RunConfig & cfg) {
     // A probability, so [0,1]. 1 would mean "only draft what the head is certain of", which is a
     // legitimate (if extreme) setting; above 1 nothing would ever be drafted and the flag would be
     // an expensive way to decode one token at a time.
-    if (cfg.spec.is_mtp() && !(cfg.spec.draft_p_min >= 0.0f && cfg.spec.draft_p_min <= SpecConfig::draft_p_min_max)) {
+    if (cfg.spec.uses_driver() &&
+        !(cfg.spec.draft_p_min >= 0.0f && cfg.spec.draft_p_min <= SpecConfig::draft_p_min_max)) {
         return fail("{mtp-p-min} must be between 0 and 1");
     }
     // Both of these are source-specific knobs. Accepting one against the other source would silently
     // do nothing, which is exactly the class of "the flag was ignored" bug this validation exists to
     // prevent — the caller asked for a behaviour the chosen source does not have.
     if (cfg.spec.is_ngram() && cfg.spec.draft_p_min != 0.0f) {
-        return fail("{mtp-p-min} is for MTP drafts (the head's own confidence in its proposal) and means nothing "
-                    "to n-gram drafts, which have no probabilities: their confidence gate is {ngram-min-match}.");
+        return fail("{mtp-p-min} is for drafts made by weights (the head's or the drafter's own confidence in its "
+                    "proposal) and means nothing to n-gram drafts, which have no probabilities: their confidence "
+                    "gate is {ngram-min-match}.");
     }
     if (cfg.spec.is_ngram() &&
         (cfg.spec.ngram_max_match < 1 || cfg.spec.ngram_max_match > SpecConfig::ngram_match_limit)) {
@@ -482,6 +550,7 @@ ValidationResult validate(const RunConfig & cfg) {
 
 bool offloads_wide_matmuls(const MoeStreamConfig & moe, int n_gpu_layers, bool prefill_device) {
     // Placement is decided by moving weights: a prefill device takes the layers for the prompt itself.
+    // dt:cfg.wide-matmuls
     if (prefill_device) return false;
     // Under overlap a streamed expert is waited for inside the CPU's expert matmul, as it is read.
     // With layers on a device, a wide graph's host-weight matmuls are offered to that device, which

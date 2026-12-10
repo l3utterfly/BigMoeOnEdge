@@ -32,6 +32,8 @@
 
 #include "../io/platform_io.h"
 #include "layer_probe.h"
+#include "open_device.h"
+#include "../moe/weight_matmul.h"
 
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -159,16 +161,8 @@ struct RunResult {
 RunResult run_gemv(ggml_backend_dev_t dev, const Probe & p, int n_threads, bool host_ptr_buffer) {
     RunResult r;
     if (!dev) return r;
-    // A registered device can still refuse to open, and some say so by throwing: an accelerator
-    // registers on any machine that has its driver and only opening a session finds hardware its
-    // kernels were not built for. That is "unmeasured" like any other failure here, and a probe
-    // must not be the thing that ends a plan.
-    ggml_backend_t backend = nullptr;
-    try {
-        backend = ggml_backend_dev_init(dev, nullptr);
-    } catch (const std::exception &) {
-        backend = nullptr;
-    }
+    // A device that did not open is "unmeasured" like any other failure here (detail::open_device).
+    ggml_backend_t backend = detail::open_device(dev);
     if (!backend) return r;
 
     // Ask the backend for its own thread setter rather than calling a CPU-specific function: it is
@@ -198,7 +192,8 @@ RunResult run_gemv(ggml_backend_dev_t dev, const Probe & p, int n_threads, bool 
 
     ggml_tensor * w = ggml_new_tensor_2d(ctx, p.type, p.cols, p.rows);
     ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.cols, p.batch);
-    ggml_tensor * y = (w && x) ? ggml_mul_mat(ctx, w, x) : nullptr;
+    std::vector<ggml_tensor *> scales;
+    ggml_tensor * y = (w && x) ? weight_mul_mat(ctx, w, x, &scales) : nullptr;
 
     // Ask before allocating: a backend without a kernel for this shape would otherwise be charged
     // for a fallback that says nothing about its own path to memory.
@@ -223,6 +218,7 @@ RunResult run_gemv(ggml_backend_dev_t dev, const Probe & p, int n_threads, bool 
         if (placed && own_buf) {
             if (!host_ptr_buffer) ggml_backend_tensor_set(w, p.weight.data(), 0, ggml_nbytes(w));
             ggml_backend_tensor_set(x, p.x.data(), 0, ggml_nbytes(x));
+            set_unit_scales(scales);
 
             ggml_cgraph * gf = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf, y);

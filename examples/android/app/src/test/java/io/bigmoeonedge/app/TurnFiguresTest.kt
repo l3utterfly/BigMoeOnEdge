@@ -20,10 +20,10 @@ class TurnFiguresTest {
     @Test
     fun theLineIsTgThenPp() {
         val s = summary()
-        assertEquals("tg 12.4 tok/s · pp 140 tok/s", TurnFigures.line(s))
+        assertEquals("tg 12.4 tok/s, pp 140 tok/s", TurnFigures.line(s))
         // Without the engine's rate, the tokens read over the time it took.
         s.remove("prefill_tps")
-        assertEquals("tg 12.4 tok/s · pp 140 tok/s", TurnFigures.line(s))
+        assertEquals("tg 12.4 tok/s, pp 140 tok/s", TurnFigures.line(s))
         // Unknown: pp is left out rather than shown as 0.
         s.remove("prefill_s")
         assertEquals("tg 12.4 tok/s", TurnFigures.line(s))
@@ -56,7 +56,7 @@ class TurnFiguresTest {
         assertEquals(listOf("speed", "time", "cache", "prompt", "context"), f.map { it.id })
         val by = f.associateBy { it.id }
         assertEquals("10.0 tok/s, plan expected 13.9", by.getValue("speed").value)
-        assertEquals("computing 70% · waiting for the disk 15% · managing the cache 2% · other 13%", by.getValue("time").value)
+        assertEquals("computing 70%, waiting for the disk 15%, managing the cache 2%, other 13%", by.getValue("time").value)
         assertEquals("81 of every 100 parts", by.getValue("cache").value)
         assertEquals("900 of 16,384 tokens", by.getValue("context").value)
         assertEquals("13.6 tok/s, 17 tokens in 1.3 s", by.getValue("prompt").value)
@@ -71,7 +71,7 @@ class TurnFiguresTest {
     fun aResidentModelStillHasItsSpeeds() {
         val s = web().put("tok_s", 93.9).put("prefill_s", 0.17).put("prefill_tps", 111.6).put("n_prompt", 19).put("n_past", 25)
             .put("cache_hit_pct", -1).put("read_mib", 0).put("compute_s_tok", 1 / 93.9).put("flash_wait_s_tok", 0.0).put("mgmt_s_tok", 0.0)
-        assertEquals("tg 93.9 tok/s · pp 112 tok/s", TurnFigures.line(s))
+        assertEquals("tg 93.9 tok/s, pp 112 tok/s", TurnFigures.line(s))
         val f = TurnFigures.of(s, 16384, null)
         assertEquals(listOf("speed", "time", "prompt", "context"), f.map { it.id })
         assertEquals("111.6 tok/s, 19 tokens in 0.2 s", f.first { it.id == "prompt" }.value)
@@ -96,7 +96,7 @@ class TurnFiguresTest {
     private val ready = Facts(serverUp = true, infoKnown = true, engineState = "ready")
 
     @Test
-    fun theStatusLineSaysWhatTheEngineDoes() {
+    fun theWelcomeSaysWhatTheEngineDoes() {
         fun say(f: Facts) = ConversationStatus.of(f)
         assertEquals(ConversationStatus(Words.UNREACHABLE, Mood.SLEEP), say(Facts(serverUp = false, infoKnown = true, engineState = "ready")))
         assertEquals(Words.CONNECTING, say(Facts(serverUp = true, infoKnown = false, engineState = "")).text)
@@ -104,28 +104,7 @@ class TurnFiguresTest {
         assertEquals(Words.LOADING, say(ready.copy(engineState = "loading")).text)
         assertEquals(ConversationStatus(Words.LOAD_ERROR, Mood.ALERT), say(ready.copy(engineState = "error")))
         assertEquals(Words.NO_MODEL, say(ready.copy(engineState = "empty")).text)
-        assertEquals(ConversationStatus(Words.READY, Mood.IDLE), say(ready))
-    }
-
-    @Test
-    fun theStatusLineFollowsTheConversation() {
-        fun say(f: Facts) = ConversationStatus.of(f).text
-        assertEquals(Words.THINKING, say(ready.copy(running = true)))
-        assertEquals(Words.WRITING, say(ready.copy(running = true, writing = true, lastIsAnswer = true)))
-        assertEquals(Words.DISK, say(ready.copy(running = true, writing = true, flashWaitMs = 40.0, wallMs = 100.0)))
-        assertEquals(Words.WRITING, say(ready.copy(running = true, writing = true, flashWaitMs = 30.0, wallMs = 100.0)))
-        assertEquals(Words.ANSWERED, say(ready.copy(lastIsAnswer = true)))
-        assertEquals(Words.STOPPED, say(ready.copy(lastIsAnswer = true, cancelled = true)))
-        assertEquals(Words.READY, say(ready.copy(cancelled = true)))
-        assertEquals(Words.FAILED, say(ready.copy(failed = true, lastIsAnswer = true)))
-        assertTrue(ConversationStatus.of(ready.copy(running = true)).mood == Mood.BUSY)
-    }
-
-    @Test
-    fun theWelcomeGreetsOnlyWhenAllIsReady() {
-        assertEquals(Words.PRIVATE, ConversationStatus.of(ready, greet = true).text)
-        assertEquals(Words.NO_MODEL, ConversationStatus.of(ready.copy(engineState = "empty"), greet = true).text)
-        assertEquals(Words.LOADING, ConversationStatus.of(ready.copy(engineState = "loading"), greet = true).text)
+        assertEquals(ConversationStatus(Words.PRIVATE, Mood.IDLE), say(ready))
     }
 
     @Test

@@ -19,13 +19,17 @@ server/         bmoe-server: the application framework every UI speaks to (docs/
                 and the engine behind the desktop web UI (docs/server-api.md)
                 openai_chat (the chat protocol), anthropic_messages and openai_responses (the
                 agent protocols, over agent_protocol's append-only stream), llama_compat (llama.cpp
-                server's timings, prompt progress, metrics and tokenizer routes, as a wire format), image_part (an image as
+                server's timings, prompt progress, metrics and tokenizer routes, as a wire format),
+                text_completion (/completion and /v1/completions: a raw prompt in llama-server's and
+                OpenAI's shapes), image_part (an image as
                 a protocol carries it, inline, to the engine's ChatImage), turn_queue,
                 server_seams (what a test puts in place of the engine and the planner),
                 settings_store, event_bus, json_util,
                 model_files (which gguf names make one model, the one-level folder scan, and what a
-                file is for by its header: model, projector, draft), plan_view (the plan as the Plan
-                screen draws it, every word included), download_policy (which download failures
+                file is for by its header: model, projector, draft), plan_view (the plan as the Machine
+                screen draws it, every word included, and a tried change's effects in words),
+                device_pictures (which picture shows a device: rules read from catalog/devices.json),
+                run_log (the last runs, expected against measured), download_policy (which download failures
                 are retried and when, what a resume needs on disk, where a .part may be deleted,
                 what a catalog file's name, URL and digest may be, the protocols curl may use),
                 sha256 (the digest a finished download is checked against),
@@ -35,9 +39,11 @@ server/         bmoe-server: the application framework every UI speaks to (docs/
                 command classifier, diffs, globs, the workspace tools that read, edits), agent_skills,
                 agent_schedule (a task's next run), agent_store (conversations, workspaces, tasks,
                 providers and their keys, on disk), provider_protocol (an OpenAI-compatible
-                service's request and streamed answer), connect (a client's settings, written with a
-                backup, and the catalog's coding agents), json_rpc (the JSON-RPC line wire the
-                Agent Client Protocol and MCP speak, over a transport a test replaces), mcp (the
+                service's request and streamed answer), connect (Connect and Disconnect: a coding
+                agent's own keys in its settings, edited in place by config_edit and given back,
+                and the catalog's coding agents), connect_command (`bmoe-server connect`),
+                json_rpc (the JSON-RPC line wire the Agent Client Protocol and MCP speak, over a
+                transport a test replaces), mcp (the
                 MCP servers: config, lazy start, their tools and calls),
                 feed (the signed release feed: Ed25519 over Monocypher, its shape held to its rules),
                 backend_packs (which packs apply, where installed ones live, which archives may be
@@ -48,8 +54,11 @@ server/         bmoe-server: the application framework every UI speaks to (docs/
                 may keep a worker team per calling thread, as ggml's OpenMP CPU backend does);
                 engine_host: the one Session, loads, the turn line, over the HostedSession seam
                 (hosted_session.h) its test drives with a scripted session; model_library: files, catalog,
-                downloads; planner_adapter: /api/plan;
+                downloads; planner_adapter: /api/plan, a change tried against it (/api/plan/try), a
+                model priced before download;
                 hf_repo (a Hugging Face repository as a source of models, pure rules),
+                model_discover (models found at the publishers catalog/sources.json names, kept
+                and refreshed in the background: GET /api/discover),
                 model_inspect (a model's gguf header read before download, against this machine),
                 request_sampling (the sampling fields every protocol may carry, read once),
                 decide_protocol (the decide request and answer at the server's edge, docs/decide.md),
@@ -70,8 +79,11 @@ desktop/        bmoe-desktop (docs/desktop-app.md): the native window over the s
                 update file), and os.h with one file per system (os_macos.mm, os_windows.cpp,
                 os_linux.cpp): tray, notifications, folder dialog, close-to-tray, one instance
 ui/             the web UI (Svelte + TypeScript); settings rendered from the parameter table
+design/         the look, once: palettes.json, logo.json, fonts.json and the font files; scripts/
+                design.py writes every UI's palettes, mark and faces from it (docs/design.md)
 catalog/        models.json: the curated model catalog, as data; clients.json: the apps the server can
-                serve and their settings (GET /api/connect)
+                serve and their settings (GET /api/connect); devices.json: the pictures a device is
+                shown with, a drawing of its kind (ui/public/devices/)
 skills/         the agent's bundled skills (SKILL.md each), staged beside bmoe-server
 packaging/      the installers release-host builds from the staged app folder: macos/
                 BigMoeOnEdge.app (bmoe-desktop its main executable) and its .dmg, windows/ the Inno
@@ -115,6 +127,9 @@ core/
     measured_knobs.h
                     the lossless knobs' verdicts as a value (what the first answer measured), their
                     text form, and the hardware fingerprint a verdict is kept against
+    serving_side.h  which of two processors serves a request sooner, from each one's decode and
+                    prompt rates on the model: one rule for the load that times both and the plans
+                    made on what it recorded
     model_records.h a model's routing record and verdicts kept on disk between loads, by content
                     fingerprint, in a folder the front-end names: one store for every front-end
     probe.h         the adapters' entry points: what fills the two profiles
@@ -132,6 +147,8 @@ core/
                   lookup finds after a drop; pure policy over a SpanOps port (platform_io underneath)
                 gguf_offsets (tensor → (shard, offset), split ggufs included), expert_layout,
                 expert_stream_source (one reader per shard), router_hook
+                cache_fill - reads a device expert cache's misses from the file straight into its
+                  slots, where the host writes the device's memory in place (experimental)
                 gate_gemv - the router-gate GEMV over float gates and over an int8 mirror, and the
                   timing of both that --gate-mirror auto reads
                 stall_union - the wall time at least one thread was stalled, not the sum of stalls
@@ -143,11 +160,16 @@ core/
                 device_arena - one or two layer slots on a prefill device, held for the session or
                   only during a prefill, filled from flash, whole layers or only the routed experts
                   (npu-prefill.md)
+                weight_matmul - the matmul the probes and the arena build outside the model's
+                  graph, with a unit scale for a type that keeps its scale outside its blocks
+                  (FP8, NVFP4), which ggml refuses to multiply without one
                 decide_probe - experimental per-decision expert usage and layer-exit answers (decide.md)
     engine/     session — composition + the generation loop (open/generate/close); open() and
                   generate() are short sequences of named steps (see "The generation loop")
                 cache_brake - the expert cache's brake: halves the budget when the run stalls and
                   the cache's own pages are being taken back, and never grows it again (pressure.md)
+                context_fallback - what a refused context is asked for again with (a smaller device
+                  cache, an unquantized V cache, a narrower graph), one remedy at a time
                 image_probe - an encoded image's size from its header alone, so an image too large
                   to decode is refused before any pixel is allocated
                 kv_cache_type - the KV cache type to the ggml type llama.cpp's context takes
@@ -169,6 +191,9 @@ core/
                 context_checkpoints — the cut-resistant part of the context state, copied at prompt
                   ends and restored when a chat turn diverges inside it (session.md)
                 ngram_draft — the prompt-lookup draft source (see ngram_draft.h)
+                draft_driver — a draft made by weights (the model's head, or a draft model in a
+                  file of its own): what the file is, from its header, and the model, context and
+                  llama.cpp speculative driver that follow from it (drafter.md)
                 thinking_control — how "thinking off" is honoured, probed per model
                 logits, prefill_support — log-softmax, batch filling and prefill attribution,
                   shared by generate / perplexity / decide
@@ -183,6 +208,8 @@ core/
                 routing - the routing record's text form, the LRU replay over it, the hit curve
                   and the hottest experts (measured-planning.md, Step 1); pure as the rules
                 measured_knobs - the knob verdicts' text form and the hardware fingerprint (Step 2)
+                serving_side - the request weighing a device and the cores are ranked by, shared
+                  by the load's answer check and the shared-device rule; pure as the rules
                 model_records - ModelRecords: the routing record and verdicts per model on disk
                 hardware_probe, model_probe, storage_probe, headroom_probe, bandwidth_probe,
                   layer_probe (one real layer of the model, its experts and its dense matrices, on
@@ -271,6 +298,10 @@ The composition root is `Session` (core/src/engine/session.cpp):
    weights, source init, release-mmap, traces), `open_prefill_device`, `arm_decode_traces`,
    `describe_run`, `warn_about_load` — each a method of the session's `Impl` that fails through
    one `Opening` context, so the order is visible in one screen and every early return is kept.
+   `SessionConfig::stop` cancels weight loading through llama.cpp's public progress callback and
+   is checked between opening stages. `engine/opening_stop.h` makes every placement, including
+   a native fallback, borrow the same flag and discard a late success; it is tested without a model.
+   In-flight driver calls, warm-ups and dense copies may finish before the next cooperative check.
 2. `generate()` — prefill the prompt, then greedily decode `n_predict` tokens, reporting
    per-token metrics. Callable repeatedly; the expert cache stays warm between calls (see
    [session.md](session.md)). Cancellable mid-flight via the abort callback. One call is a

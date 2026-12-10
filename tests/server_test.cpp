@@ -27,8 +27,10 @@
 #include "access.h"
 #include "agent_protocol.h"
 #include "anthropic_messages.h"
+#include "client_watch.h"
 #include "cpu_thermal.h"
 #include "decide_protocol.h"
+#include "device_pictures.h"
 #include "download_policy.h"
 #include "event_bus.h"
 #include "hf_repo.h"
@@ -36,7 +38,13 @@
 #include "image_part.h"
 #include "json_util.h"
 #include "llama_compat.h"
+#include "text_completion.h"
 #include "model_delete.h"
+#include "model_discover.h"
+#include "run_log.h"
+#include "header_facts.h"
+#include "model_inspect.h"
+#include "model_pick.h"
 #include "model_files.h"
 #include "openai_chat.h"
 #include "openai_responses.h"
@@ -58,6 +66,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <limits>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -137,7 +146,15 @@ static void protocol_tests() {
               "a tool's schema travels as JSON text");
         check(r.turn.tool_choice == ToolChoice::Required && r.stream && r.include_usage && r.turn.n_predict == 7,
               "tool_choice, stream, include_usage and max_tokens are read");
+        check(!r.turn.parallel_tool_calls.has_value(), "no parallel_tool_calls leaves it to the template");
     }
+    for (const char * v : {"true", "false"})
+        check(parsed(std::string(R"j({"messages":[{"role":"user","content":"hi"}],"parallel_tool_calls":)j") + v + "}")
+                      .turn.parallel_tool_calls == (std::string(v) == "true"),
+              std::string("parallel_tool_calls ") + v + " is the request's");
+    check(!parsed(R"j({"messages":[{"role":"user","content":"hi"}],"parallel_tool_calls":"no"})j")
+               .turn.parallel_tool_calls.has_value(),
+          "a parallel_tool_calls that is not a boolean leaves it to the template");
     {
         const OpenAiChatRequest r = parsed(R"j({"messages":[{"role":"user","content":"x"},
             {"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":{"k":1}}}]},
@@ -232,6 +249,66 @@ static void protocol_tests() {
                 .turn.think &&
             !parsed(R"j({"messages":[{"role":"user","content":"hi"}]})j", nullptr, nullptr, false).turn.think,
         "thinking off by default: any effort but none turns it on, and no field keeps the default");
+    {
+        // The level reaches the template as the client typed it: the server holds no list of levels.
+        const OpenAiChatRequest xhigh = parsed(
+            R"j({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"})j", nullptr, nullptr, false);
+        check(xhigh.turn.think && xhigh.turn.reasoning_effort == "xhigh",
+              "reasoning_effort: a level turns thinking on and is forwarded verbatim");
+        const OpenAiChatRequest off =
+            parsed(R"j({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"})j");
+        check(!off.turn.think && off.turn.reasoning_effort == "off", "reasoning_effort: off turns thinking off");
+        const OpenAiChatRequest kw = parsed(
+            R"j({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"reasoning_effort":"low"}})j",
+            nullptr, nullptr, false);
+        check(kw.turn.think && kw.turn.reasoning_effort == "low",
+              "chat_template_kwargs.reasoning_effort is read as llama.cpp clients send it");
+        check(parsed(R"j({"messages":[{"role":"user","content":"hi"}]})j").turn.reasoning_effort.empty() &&
+                  parsed(R"j({"messages":[{"role":"user","content":"hi"}]})j").turn.reasoning_budget == -1,
+              "no field: no effort passed and no reasoning budget");
+
+        // The session's settings are the default a request overrides.
+        RunConfig cfg;
+        cfg.n_predict = 100;
+        cfg.think = true;
+        cfg.reasoning_effort = "off";
+        cfg.reasoning_budget = 512;
+        OpenAiChatRequest r;
+        std::string e;
+        check(parse_chat_request(json::parse(R"j({"messages":[{"role":"user","content":"hi"}]})j"), cfg, r, e) &&
+                  !r.turn.think && r.turn.reasoning_effort == "off" && r.turn.reasoning_budget == 512,
+              "the configured effort decides the default switch, and the configured budget holds");
+        r = {};
+        check(parse_chat_request(json::parse(R"j({"messages":[{"role":"user","content":"hi"}],
+                "reasoning_effort":"high","reasoning_budget_tokens":64})j"),
+                                 cfg, r, e) &&
+                  r.turn.think && r.turn.reasoning_effort == "high" && r.turn.reasoning_budget == 64,
+              "a request's effort and reasoning_budget_tokens beat the session's");
+        r = {};
+        check(parse_chat_request(json::parse(R"j({"messages":[{"role":"user","content":"hi"}],
+                "thinking_budget_tokens":0})j"),
+                                 cfg, r, e) &&
+                  r.turn.reasoning_budget == 0,
+              "thinking_budget_tokens, llama-server's older name, is read too");
+        r = {};
+        check(parse_chat_request(json::parse(R"j({"messages":[{"role":"user","content":"hi"}],
+                "reasoning_budget_tokens":-1})j"),
+                                 cfg, r, e) &&
+                  r.turn.reasoning_budget == 512,
+              "reasoning_budget_tokens -1 keeps the configured budget, as on llama-server");
+        r = {};
+        check(!parse_chat_request(json::parse(R"j({"messages":[{"role":"user","content":"hi"}],
+                "reasoning_budget_tokens":-5})j"),
+                                  cfg, r, e) &&
+                  !e.empty(),
+              "a reasoning budget below -1 is refused");
+        r = {};
+        check(parse_chat_request(json::parse(R"j({"messages":[{"role":"user","content":"hi"}],
+                "reasoning_effort":"high","think":false})j"),
+                                 cfg, r, e) &&
+                  !r.turn.think && r.turn.reasoning_effort == "high",
+              "the server's own think still wins over an effort level");
+    }
 
     const std::pair<const char *, const char *> formats[] = {
         {"null", ""},
@@ -608,6 +685,21 @@ static void anthropic_tests() {
     bool ok = false;
     std::string err;
     {
+        const AnthropicRequest r = anthropic(R"j({"model":"m","max_tokens":100,
+            "messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":2048}})j",
+                                             &ok, &err);
+        check(ok && r.turn.think && r.turn.reasoning_budget == 2048,
+              "thinking.budget_tokens is the turn's reasoning budget: " + err);
+        const AnthropicRequest plain =
+            anthropic(R"j({"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}]})j", &ok, &err);
+        check(ok && plain.turn.reasoning_budget == -1 && plain.turn.reasoning_effort.empty(),
+              "no thinking block: no reasoning budget and no effort");
+        anthropic(R"j({"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}],
+            "thinking":{"type":"enabled","budget_tokens":"lots"}})j",
+                  &ok, &err);
+        check(!ok && !err.empty(), "a budget_tokens that is not an integer is refused");
+    }
+    {
         // What Claude Code sends: a metadata block first in system, text blocks, a system turn
         // after the first user message, a deferred tool, adaptive thinking.
         const AnthropicRequest r = anthropic(R"j({"model":"m","max_tokens":32000,"stream":true,
@@ -652,6 +744,13 @@ static void anthropic_tests() {
               "a tool result is a tool message, named after its call, before the user's text");
         check(r.turn.tool_choice == ToolChoice::Required && !r.turn.think && r.turn.n_predict == 50 && !r.stream,
               "any is required, thinking can be turned off, max_tokens is the budget");
+        check(!r.turn.parallel_tool_calls.has_value(), "parallel calls are left to the template");
+        check(anthropic(R"j({"max_tokens":5,"messages":[{"role":"user","content":"hi"}],
+                  "tool_choice":{"type":"auto","disable_parallel_tool_use":true}})j",
+                        &ok)
+                          .turn.parallel_tool_calls == false &&
+                  ok,
+              "disable_parallel_tool_use takes them away");
     }
     {
         const AnthropicRequest r = anthropic(R"j({"messages":[{"role":"user","content":[
@@ -783,6 +882,13 @@ static void responses_tests() {
     bool ok = false;
     std::string err;
     {
+        const ResponsesRequest r = responses(R"j({"input":"hi","reasoning":{"effort":"xhigh"}})j", &ok, &err);
+        check(ok && r.turn.think && r.turn.reasoning_effort == "xhigh",
+              "reasoning.effort is forwarded verbatim and turns thinking on: " + err);
+        const ResponsesRequest off = responses(R"j({"input":"hi","reasoning":{"effort":"none"}})j", &ok, &err, true);
+        check(ok && !off.turn.think && off.turn.reasoning_effort == "none", "reasoning.effort none turns thinking off");
+    }
+    {
         // What Codex sends: developer messages first, built-in tools beside the functions, store off.
         const ResponsesRequest r = responses(R"j({"model":"m","stream":true,"store":false,"instructions":"Be precise.",
             "input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"perms"}]},
@@ -803,6 +909,7 @@ static void responses_tests() {
         check(r.turn.tools.size() == 1 && r.turn.tools[0].name == "exec_command" &&
                   r.turn.tool_choice == ToolChoice::Auto,
               "function tools are described, built-in ones dropped");
+        check(r.turn.parallel_tool_calls == true, "parallel_tool_calls is read, as on the chat endpoint");
     }
     {
         const ResponsesRequest r = responses(R"j({"input":[
@@ -1005,7 +1112,7 @@ static void settings_tests() {
     check(s.load().empty(), "no settings file is a clean start");
     check(s.config().n_threads == 4, "defaults apply");
 
-    s.apply_plan({{"threads", "6"}, {"io-threads", "2"}}, json::array());
+    s.apply_plan({{"threads", "6"}, {"io-threads", "2"}}, json::array(), "");
     check(s.config().n_threads == 6 && s.config().moe.io_threads == 2, "plan layer overrides defaults");
     check(s.operator_keys().empty(), "a plan is not an operator choice");
 
@@ -1086,7 +1193,7 @@ static void planning_config_tests() {
     defaults.moe.enabled = true;
     SettingsStore store(defaults, path);
     store.apply(json{{"threads", 6}}, {});
-    store.apply_plan({{"cache-mb", "1333"}, {"force-cache", "true"}}, json::array());
+    store.apply_plan({{"cache-mb", "1333"}, {"force-cache", "true"}}, json::array(), "");
     check(store.config().moe.cache_mb == 1333 && store.config().moe.force_cache && store.config().n_threads == 6,
           "the plan layer is in the config");
     const RunConfig base = store.planning_config();
@@ -1101,11 +1208,39 @@ static void planning_config_tests() {
     for (const ParamDesc & d : params())
         if (d.get(planned) != d.get(base)) second[d.key] = d.get(planned);
     check(second.count("force-cache") == 1 && second.count("cache-mb") == 1, "a repeated choice is still a value");
-    store.apply_plan(second, json::array());
+    store.apply_plan(second, json::array(), "");
     // (validate() wants a model path too; the cache rule is the one this guards.)
     check(store.config().moe.cache_mb == 1233 && store.config().moe.force_cache &&
               validate(store.config()).error.find("pathological") == std::string::npos,
           "the second plan applies whole, and the cache rule is satisfied");
+    std::filesystem::remove(path);
+}
+
+// #718: a plan's values are placement for the model it was made for, so the layer is in force only
+// while the settings name that model, and a plan that could not be made leaves none behind.
+static void plan_layer_model_tests() {
+    const std::string path = (std::filesystem::temp_directory_path() / "bmoe_server_test_plan_model.json").string();
+    std::filesystem::remove(path);
+    RunConfig defaults;
+    defaults.moe.enabled = true;
+    SettingsStore store(defaults, path);
+    store.apply(json{{"model", "/models/a.gguf"}}, {});
+    store.apply_plan({{"cache-mb", "1333"}, {"threads", "6"}}, json::array({"a's decisions"}), "/models/a.gguf");
+    check(store.config().moe.cache_mb == 1333 && store.config().n_threads == 6 && !store.plan_decisions().is_null(),
+          "the plan is in force for the model it was made for");
+    store.apply(json{{"model", "/models/b.gguf"}}, {});
+    const RunConfig other = store.config();
+    check(other.model_path == "/models/b.gguf" && other.moe.cache_mb == defaults.moe.cache_mb &&
+              other.n_threads == defaults.n_threads && store.plan_decisions().is_null(),
+          "another model opens with none of that plan's values or decisions");
+    store.apply(json{{"model", "/models/a.gguf"}}, {});
+    check(store.config().moe.cache_mb == 1333, "back on the plan's model, its plan is in force again");
+    store.set_launch_values({{"model", "/models/b.gguf"}});
+    check(store.config().moe.cache_mb == defaults.moe.cache_mb, "a launch flag naming another model leaves it out");
+    store.set_launch_values({});
+    store.clear_plan();
+    check(store.config().moe.cache_mb == defaults.moe.cache_mb && store.plan_decisions().is_null(),
+          "a cleared plan leaves no layer behind");
     std::filesystem::remove(path);
 }
 
@@ -1222,6 +1357,87 @@ static void llama_compat_tests() {
           "a piece that splits a code point goes out as its bytes");
     check(slots_json(4096, true)[0]["is_processing"] == true && props_json(PropsFacts{})["total_slots"] == 1,
           "one slot: the server answers one turn at a time");
+    PropsFacts penalized;
+    penalized.presence_penalty = 1.5f;
+    penalized.repeat_last_n = -1;
+    const json pp = props_json(penalized)["default_generation_settings"]["params"];
+    check(pp["presence_penalty"] == 1.5 && pp["frequency_penalty"] == 0.0 && pp["repeat_penalty"] == 1.0 &&
+              pp["repeat_last_n"] == -1,
+          "/props reports the session's penalties beside its sampling");
+}
+
+static void text_completion_tests() {
+    RunConfig cfg;
+    cfg.n_predict = 64;
+    TextCompletionRequest r;
+    std::string err;
+    const auto parse = [&](const json & body, CompletionDialect d) {
+        r = TextCompletionRequest{};
+        err.clear();
+        return parse_text_completion(body, d, cfg, r, err);
+    };
+    check(parse(json{{"prompt", "Once upon"}, {"n_predict", 8}, {"temperature", 0.5}, {"stop", {"\n"}}},
+                CompletionDialect::Llama) &&
+              r.turn.raw && r.turn.prompt == "Once upon" && r.turn.n_predict == 8 && r.turn.sampling &&
+              r.turn.sampling->temp == 0.5f && r.turn.stop_text == std::vector<std::string>{"\n"} &&
+              r.turn.messages.empty() && !r.turn.think && !r.stream,
+          "completion: a raw prompt with its budget, sampling and stop text");
+    check(parse(json{{"prompt", "x"}, {"n_predict", -1}}, CompletionDialect::Llama) && r.turn.n_predict == 64,
+          "completion: n_predict -1 is the session's budget");
+    check(parse(json{{"prompt", json::array({"x"})},
+                     {"max_tokens", 5},
+                     {"stream", true},
+                     {"stream_options", {{"include_usage", true}}}},
+                CompletionDialect::OpenAi) &&
+              r.turn.prompt == "x" && r.turn.n_predict == 5 && r.stream && r.include_usage,
+          "v1/completions: one prompt in an array, max_tokens, a stream with usage");
+    check(parse(json{{"prompt", "x"}, {"max_tokens", 5}, {"logprobs", nullptr}, {"echo", false}},
+                CompletionDialect::OpenAi),
+          "v1/completions: a null logprobs and echo false are no request");
+    check(!parse(json{{"prompt", json::array({"a", "b"})}}, CompletionDialect::OpenAi) &&
+              err.find("one string") != std::string::npos,
+          "v1/completions: several prompts are several choices, refused");
+    check(!parse(json{{"prompt", json::array({1, 2, 3})}}, CompletionDialect::Llama) &&
+              err.find("token ids") != std::string::npos,
+          "completion: a prompt of token ids is refused");
+    check(!parse(json{{"prompt", ""}}, CompletionDialect::Llama) && !parse(json::object(), CompletionDialect::Llama),
+          "completion: no prompt, or an empty one, is refused");
+    check(!parse(json{{"prompt", "x"}, {"grammar", "root ::= \"a\""}}, CompletionDialect::Llama) &&
+              err.find("grammar") != std::string::npos,
+          "completion: a grammar is refused, not ignored");
+    check(!parse(json{{"prompt", "x"}, {"n_probs", 3}}, CompletionDialect::Llama) &&
+              !parse(json{{"prompt", "x"}, {"logprobs", 2}}, CompletionDialect::OpenAi),
+          "completion: logprobs are refused, not computed and dropped");
+    check(!parse(json{{"prompt", "x"}, {"echo", true}}, CompletionDialect::OpenAi) &&
+              !parse(json{{"prompt", "x"}, {"suffix", "y"}}, CompletionDialect::OpenAi) &&
+              !parse(json{{"prompt", "x"}, {"n", 2}}, CompletionDialect::OpenAi),
+          "v1/completions: echo, suffix and n > 1 are refused");
+
+    RunResult res;
+    res.ok = true;
+    res.generated_text = "a tale\n";
+    res.summary.n_prompt = 3;
+    res.summary.n_generated = 4;
+    res.summary.n_past = 7;
+    res.summary.n_predict = 8;
+    ChatResponseMeta meta{"cmpl-1", 1, "m"};
+    const json l = text_completion_json(CompletionDialect::Llama, meta, res, "stop", "Once");
+    check(l["content"] == "a tale\n" && l["stop"] == true && l["stop_type"] == "eos" && l["tokens_predicted"] == 4 &&
+              l["tokens_evaluated"] == 3 && l["prompt"] == "Once" && l["has_new_line"] == true && l.contains("timings"),
+          "completion: llama-server's answer");
+    const json o = text_completion_json(CompletionDialect::OpenAi, meta, res, "length", "Once");
+    check(o["object"] == "text_completion" && o["choices"][0]["text"] == "a tale\n" &&
+              o["choices"][0]["finish_reason"] == "length" && o["usage"]["completion_tokens"] == 4,
+          "v1/completions: OpenAI's answer");
+    check(text_completion_chunk(CompletionDialect::Llama, meta, "a")["stop"] == false &&
+              text_completion_chunk(CompletionDialect::OpenAi, meta, "a")["choices"][0]["text"] == "a",
+          "completion: a streamed piece in each shape");
+    const json last = text_completion_last_chunk(CompletionDialect::Llama, meta, res, "length", "Once", false);
+    check(last["stop"] == true && last["content"] == "" && last["stop_type"] == "limit",
+          "completion: the stream ends at stop:true with no text of its own");
+    const json olast = text_completion_last_chunk(CompletionDialect::OpenAi, meta, res, "stop", "Once", true);
+    check(olast["choices"][0]["finish_reason"] == "stop" && olast["usage"]["total_tokens"] == 7,
+          "v1/completions: the last chunk names the finish and, asked, the usage");
 }
 
 static void request_sampling_tests() {
@@ -1241,6 +1457,16 @@ static void request_sampling_tests() {
           "sampling: OpenAI's and llama-server's fields, each read");
     check(parse(json{{"seed", -1}}, SamplingDialect::Chat, t, err) && *t.sampling->seed == SamplingConfig::seed_random,
           "sampling: seed -1 is a fresh seed, as in llama-server");
+    // A penalty left out stays unset, so the session's penalty parameters fill it (#715).
+    check(parse(json{{"presence_penalty", 1.5}, {"repeat_last_n", -1}}, SamplingDialect::Chat, t, err) &&
+              *t.sampling->presence_penalty == 1.5f && *t.sampling->penalty_last_n == -1 &&
+              !t.sampling->frequency_penalty && !t.sampling->repeat_penalty &&
+              parse(json{{"repeat_penalty", 1.05}, {"frequency_penalty", -0.5}}, SamplingDialect::Chat, t, err) &&
+              *t.sampling->repeat_penalty == 1.05f && *t.sampling->frequency_penalty == -0.5f &&
+              !t.sampling->presence_penalty && !t.sampling->penalty_last_n &&
+              parse(json{{"repeat_penalty", 0.001}}, SamplingDialect::Chat, t, err) &&
+              !parse(json{{"repeat_penalty", 0.0005}}, SamplingDialect::Chat, t, err),
+          "sampling: each penalty is read, and one left out keeps the session's");
     check(!parse(json{{"temperature", -0.1}}, SamplingDialect::Chat, t, err) &&
               !parse(json{{"top_p", 1.5}}, SamplingDialect::Chat, t, err) &&
               !parse(json{{"top_k", 2.5}}, SamplingDialect::Chat, t, err) &&
@@ -1292,6 +1518,9 @@ static void access_tests() {
               is_api_path("/chat/completions/input_tokens") && is_api_path("/models") && is_api_path("/metrics") &&
               !is_api_path("/healthz") && !is_api_path("/modelsx") && !is_api_path("/index.html"),
           "llama-server's unprefixed paths are the engine, under the same key and origin rules");
+    check(is_api_path("/completion") && is_api_path("/completions") && is_api_path("/v1/completions") &&
+              !is_api_path("/completionx"),
+          "the text completion paths are the engine too");
     check(is_loopback_host("127.0.0.1") && is_loopback_host("localhost:8765") && is_loopback_host("[::1]:8765") &&
               is_loopback_host("::1") && !is_loopback_host("0.0.0.0") && !is_loopback_host("example.com:8765") &&
               !is_loopback_host("192.168.1.10"),
@@ -1368,6 +1597,44 @@ static void access_tests() {
         so.has_origin = true;
         so.origin = "http://127.0.0.1:8765";
         check(check_access(local, so).allowed(), "an Origin the server knows decides over Sec-Fetch-Site");
+    }
+    {
+        // The UI opened from another machine on the network (#783): its origin is the address the
+        // request was sent to, which is not one of the loopback origins known at launch.
+        AccessPolicy open = local;
+        open.loopback = false;
+        RequestFacts f = req("POST", "/v1/chat/completions");
+        f.content_type = "application/json";
+        f.host = "gandalf:8765";
+        f.has_origin = true;
+        f.origin = "http://gandalf:8765";
+        // Without a key a name is refused: a DNS-rebinding page shows exactly this Host and Origin.
+        check(check_access(open, f).status == 403,
+              "a server open without a key does not take a name's page as its own");
+        AccessPolicy keyed_open = open;
+        keyed_open.api_key = "s3cret";
+        f.authorization = "Bearer s3cret";
+        check(check_access(keyed_open, f).allowed(),
+              "with a key, the UI opened through the server's network name is its own page");
+        f.authorization.clear();
+        check(check_access(keyed_open, f).status == 401, "and the key still gates it");
+        f.host = "[fe80::1]:8765";
+        f.origin = "http://[fe80::1]:8765";
+        check(check_access(open, f).allowed(), "an IPv6 literal names no domain to rebind");
+        f.host = "192.168.1.20:8765";
+        f.origin = "http://192.168.1.20:8765";
+        check(check_access(open, f).allowed(), "and through its LAN address");
+        f.origin = "http://192.168.1.20:5173";
+        check(check_access(open, f).status == 403, "another port on that address is still another origin");
+        f.origin = "https://192.168.1.20:8765";
+        check(check_access(open, f).status == 403, "and so is another scheme");
+        f.origin = "http://evil.example";
+        check(check_access(open, f).status == 403, "a foreign page is refused beyond loopback too");
+        RequestFacts l = req("GET", "/api/plan");
+        l.host = "127.0.0.1:8765";
+        l.has_origin = true;
+        l.origin = "http://127.0.0.1:9000";
+        check(check_access(local, l).status == 403, "a page on another local port is not this server's own");
     }
     {
         AccessPolicy keyed = local;
@@ -1700,6 +1967,62 @@ static void model_files_tests() {
         check(projector_for(nameless, {{"/m/mmproj-only.gguf", proj("Whatever")}}) == "/m/mmproj-only.gguf",
               "pairing: a model with no name takes the folder's only projector");
         check(projector_for(nameless, folder).empty(), "pairing: ...but never one of two");
+
+        // The draft model that goes with a model: by the facts the speculative driver checks, never by a
+        // name. The vocabulary (its count and its tokens' hash), the hidden width, and target layers the
+        // model has; exactly one file passing all three.
+        GgufHeaderFacts target = model;
+        target.n_embd = 2048;
+        target.n_vocab = 248320;
+        target.vocab_hash = 0x5eedull;
+        auto drafter = [&](const std::string & name) {
+            GgufHeaderFacts d;
+            d.ok = true;
+            d.arch = "dflash";
+            d.type = "model";
+            d.n_block = 5;
+            d.reads_target = true;
+            d.n_target_layers = 5;
+            d.target_layer_max = 37;
+            d.n_embd = target.n_embd;
+            d.n_vocab = target.n_vocab;
+            d.vocab_hash = target.vocab_hash;
+            d.name = name;
+            return d;
+        };
+        GgufHeaderFacts head = target;
+        head.n_block = 1;
+        head.n_nextn = 1;
+        const CompanionFile real{"/m/qwen-dflash.gguf", drafter("Qwendflash")};
+        check(drafter_for(target, {real}) == real.path,
+              "drafter pairing: a name unlike the model's ('Qwendflash') pairs on the facts");
+        check(drafter_for(target, {{"/m/head.gguf", head}, {"/m/mmproj-qwen.gguf", proj("Qwen3.6-35B-A3B")}, real}) ==
+                  real.path,
+              "drafter pairing: a head file or a projector beside it is no draft model");
+        GgufHeaderFacts other_vocab = drafter("Qwen3.6-35B-A3B-DFlash");
+        other_vocab.vocab_hash = 0xbadull;
+        GgufHeaderFacts other_count = drafter("Qwen3.6-35B-A3B-DFlash");
+        other_count.n_vocab = 151936;
+        GgufHeaderFacts other_width = drafter("Qwen3.6-35B-A3B-DFlash");
+        other_width.n_embd = 4096;
+        GgufHeaderFacts too_deep = drafter("Qwen3.6-35B-A3B-DFlash");
+        too_deep.target_layer_max = target.n_block;
+        check(drafter_for(target, {{"/m/a.gguf", other_vocab}}).empty(),
+              "drafter pairing: another vocabulary, the name matching, is no pairing");
+        check(drafter_for(target, {{"/m/a.gguf", other_count}}).empty(),
+              "drafter pairing: another token count is none");
+        check(drafter_for(target, {{"/m/a.gguf", other_width}}).empty(),
+              "drafter pairing: another hidden width is none");
+        check(drafter_for(target, {{"/m/a.gguf", too_deep}}).empty(),
+              "drafter pairing: a layer read past the model's blocks is none");
+        check(drafter_for(target, {{"/m/a.gguf", other_width}, real}) == real.path,
+              "drafter pairing: the one file that fits among others that do not");
+        check(drafter_for(target, {real, {"/m/b.gguf", drafter("DSpark")}}).empty(),
+              "drafter pairing: two draft models that fit is the person's choice");
+        GgufHeaderFacts no_vocab = target;
+        no_vocab.n_vocab = 0;
+        check(drafter_for(no_vocab, {real}).empty(),
+              "drafter pairing: a model without a vocabulary to check pairs none");
         check(projector_for(model, {{"/m/draft.gguf", other}}).empty(), "pairing: a folder without a projector");
         check(name_key("Qwen3.6-35B-A3B") == "qwen3635ba3b" && name_key("Qwen3.6 35B A3B") == "qwen3635ba3b",
               "pairing: the name key keeps letters and digits only");
@@ -1800,6 +2123,50 @@ static void hf_tests() {
     check(models[1].name == "Qwen3.6-35B-A3B-Q4_K_M.gguf" && models[1].quant == "Q4_K_M" && models[1].complete() &&
               models[1].bytes == 20419565568ull,
           "hf: a lone file is a complete model of one");
+    // A set whose missing shard is kept once under another name, which its header declares.
+    {
+        const json shared = json::parse(R"([
+          {"type":"file","path":"M-IQ3_XXS-00001-of-00002.gguf","size":1000},
+          {"type":"file","path":"M-IQ2_S-00001-of-00002.gguf","size":900},
+          {"type":"file","path":"ngram/M-ngram-BF16.gguf","size":400},
+          {"type":"file","path":"ngram/M-ngram-Q8_0.gguf","size":200},
+          {"type":"file","path":"mmproj-M-BF16.gguf","size":50}
+        ])");
+        std::vector<HfModel> ms;
+        check(parse_hf_tree(shared, ms, err) && ms.size() == 5, "hf: shared shard listing parses");
+        const std::vector<HfFile> cands = hf_stand_in_candidates(ms, 16);
+        check(cands.size() == 3, "hf: with a set missing a shard, every lone file is a candidate");
+        check(hf_stand_in_candidates(models, 16).size() == 3 &&
+                  hf_stand_in_candidates(std::vector<HfModel>{models[1]}, 16).empty(),
+              "hf: a listing with no incomplete set reads no header");
+        std::vector<HfSplitPart> parts;
+        for (const HfFile & f : cands)
+            if (f.path.rfind("ngram/", 0) == 0) parts.push_back({f, 1, 2}); // the projector declares no split
+        complete_split_sets(ms, parts, 8);
+        std::vector<std::string> names;
+        for (const HfModel & m : ms)
+            names.push_back(m.name);
+        check(ms.size() == 5 && std::find(names.begin(), names.end(), "ngram/M-ngram-BF16.gguf") == names.end(),
+              "hf: each set completed both ways, the stand-ins no longer listed as models");
+        const auto it = std::find_if(ms.begin(), ms.end(), [](const HfModel & m) {
+            return m.name == "M-IQ3_XXS-00001-of-00002.gguf+ngram/M-ngram-Q8_0.gguf";
+        });
+        check(it != ms.end() && it->complete() && it->bytes == 1200 && it->files.size() == 2 &&
+                  hf_file_name(it->files[1]) == "M-IQ3_XXS-00002-of-00002.gguf" && it->quant == "IQ3_XXS + Q8_0",
+              "hf: the stand-in is saved as the missing shard");
+        if (it != ms.end()) {
+            const CatalogEntry ce = hf_catalog_entry("https://huggingface.co", r, *it);
+            check(ce.title == "M-IQ3_XXS" && ce.files.size() == 2 &&
+                      ce.files[0].name == "M-IQ3_XXS-00001-of-00002.gguf" &&
+                      ce.files[1].name == "M-IQ3_XXS-00002-of-00002.gguf" &&
+                      ce.files[1].url.find("/ngram/M-ngram-Q8_0.gguf") != std::string::npos,
+                  "hf: its catalog entry downloads the stand-in under the shard's name");
+        }
+        std::vector<HfModel> other;
+        parse_hf_tree(shared, other, err);
+        complete_split_sets(other, {{cands[0], 2, 3}}, 8);
+        check(other.size() == 5 && !other[0].complete(), "hf: a part of another split shape completes nothing");
+    }
     std::vector<HfModel> none;
     check(!parse_hf_tree(json{{"error", "Repository not found"}}, none, err) && err == "Repository not found" &&
               none.empty(),
@@ -2883,21 +3250,23 @@ static void service_tests() {
 }
 
 // A streamed turn's writer (stream_keepalive.h). Timing-based: the margins are wide (a keep-alive
-// interval of 30 ms checked over 400 ms; writes every 10 ms against an interval of 1 s) so a
-// loaded CI machine does not flip them.
+// interval of 30 ms checked over 400 ms; writes every 10 ms against an interval of 1 s; looks every
+// 20 ms checked over 400 ms) so a loaded CI machine does not flip them.
 static void keepalive_tests() {
     using namespace std::chrono_literals;
     struct Sink {
         std::mutex m;
         std::vector<std::string> frames;
         bool fail = false;
+        int ok_left = -1; // writes that still go through before every one fails; -1: no limit
         void set_fail(bool v) {
             std::lock_guard<std::mutex> g(m);
             fail = v;
         }
         bool write(const std::string & f) {
             std::lock_guard<std::mutex> g(m);
-            if (fail) return false;
+            if (fail || ok_left == 0) return false;
+            if (ok_left > 0) --ok_left;
             frames.push_back(f);
             return true;
         }
@@ -2947,7 +3316,653 @@ static void keepalive_tests() {
         sink.set_fail(false);
         std::this_thread::sleep_for(100ms);
         check(!w.write("y") && sink.size() == 0, "keepalive: nothing is written after a failed write, ping included");
+        check(w.stop_flag()->load(), "keepalive: a failed write raises the turn's stop");
     }
+    {
+        Sink sink;
+        std::atomic<int> looks{0};
+        StreamKeepalive w([&](const std::string & f) { return sink.write(f); }, "PING", 1000ms,
+                          [&] {
+                              ++looks;
+                              return false;
+                          },
+                          20ms);
+        std::this_thread::sleep_for(400ms);
+        w.stop();
+        check(looks >= 2 && sink.count("PING") == 0,
+              "keepalive: a connection that reads open is looked at and gets no early ping (" +
+                  std::to_string(looks.load()) + " looks)");
+        check(!w.stop_flag()->load(), "keepalive: and its turn's stop stays down");
+    }
+    {
+        // A half-close: the connection reads closed, every write goes through.
+        Sink sink;
+        StreamKeepalive w([&](const std::string & f) { return sink.write(f); }, "PING", 1000ms, [] { return true; },
+                          20ms);
+        std::this_thread::sleep_for(400ms);
+        const int pings = sink.count("PING");
+        check(pings == StreamKeepalive::kProbes,
+              "keepalive: a connection that reads closed gets the probes and then no more (" + std::to_string(pings) +
+                  ")");
+        check(w.write("t") && !w.stop_flag()->load(), "keepalive: a client that only half-closed keeps its turn");
+        w.stop();
+    }
+    {
+        // A client that left: the first write after it still goes out, its reset fails the next.
+        Sink sink;
+        sink.ok_left = 1;
+        StreamKeepalive w([&](const std::string & f) { return sink.write(f); }, "PING", 1000ms, [] { return true; },
+                          20ms);
+        std::this_thread::sleep_for(400ms);
+        check(w.stop_flag()->load() && !w.alive() && sink.count("PING") == 1,
+              "keepalive: a client that left is found by the second probe, which raises the turn's stop");
+        w.stop();
+    }
+}
+
+// The watch over a turn answered whole (client_watch.h). Timing-based like the keep-alive's: looks
+// every 20 ms checked over 400 ms, and an end checked against a look of 1 s.
+static void client_watch_tests() {
+    using namespace std::chrono_literals;
+    {
+        std::atomic<int> looks{0};
+        {
+            ClientWatch w(
+                [&] {
+                    ++looks;
+                    return false;
+                },
+                20ms);
+            std::this_thread::sleep_for(400ms);
+            check(looks >= 2 && !w.gone() && !w.stop_flag()->load(),
+                  "client watch: a connection that reads open is looked at and its turn's stop stays down (" +
+                      std::to_string(looks.load()) + " looks)");
+        }
+        const int after = looks;
+        std::this_thread::sleep_for(100ms);
+        check(looks == after, "client watch: nothing is looked at once it has ended");
+    }
+    {
+        std::atomic<int> looks{0};
+        ClientWatch w(
+            [&] {
+                ++looks;
+                return true;
+            },
+            20ms);
+        std::this_thread::sleep_for(400ms);
+        check(w.gone() && w.stop_flag()->load(), "client watch: a connection that reads closed raises the turn's stop");
+        check(looks == 1, "client watch: and is looked at no more (" + std::to_string(looks.load()) + " looks)");
+    }
+    {
+        std::atomic<int> looks{0};
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            ClientWatch w(
+                [&] {
+                    ++looks;
+                    return true;
+                },
+                1000ms);
+        }
+        const auto took = std::chrono::steady_clock::now() - t0;
+        check(took < 500ms && looks == 0, "client watch: its end does not wait for the next look");
+    }
+}
+
+// The device pictures are data: the shipped table loads whole, a specific row wins over the fallback,
+// and a row that would leave the UI's folder is refused.
+// Models discovered at the publishers catalog/sources.json names (model_discover.h): the sources as
+// data, the URL each publisher is listed by, the model a repository's listing gives, and the kept
+// list, against a fake site and a fake clock. No network.
+// A header's facts, kept and read back, are the facts: every field the probes fill, at a value no
+// default has, comes back the same; a file another shape refuses.
+void header_facts_tests() {
+    RemoteHeader r;
+    r.ok = true;
+    GgufHeaderFacts & h = r.header;
+    h.arch = "a";
+    h.n_expert = 2;
+    h.n_expert_used = 3;
+    h.type = "model";
+    h.n_block = 4;
+    h.n_nextn = 5;
+    h.reads_target = true;
+    h.n_target_layers = 6;
+    h.target_layer_max = 7;
+    h.n_embd = 8;
+    h.n_vocab = 9;
+    h.vocab_hash = 0xfedcba9876543210ull;
+    h.name = "n";
+    h.ok = true;
+    ModelProfile & m = r.model;
+    m.arch = "b";
+    m.is_moe = true;
+    m.n_layer = 11;
+    m.n_block = 12;
+    m.n_moe_layer = 13;
+    m.moe_layers = {1, 2};
+    m.n_expert = 14;
+    m.n_expert_used = 15;
+    m.n_swa = 16;
+    m.n_embd = 17;
+    m.n_vocab = 18;
+    m.n_expert_projections = 19;
+    m.file_bytes = 20;
+    m.n_params = 21;
+    m.n_params_active = 22;
+    m.expert_bytes = 23;
+    m.expert_params = 39;
+    m.dense_bytes = 24;
+    m.largest_dense_tensor = 25;
+    m.draft_file_bytes = 26;
+    m.mtp_block_bytes = 27;
+    m.n_mtp_layer = 28;
+    m.projector_bytes = 29;
+    m.embedding_tensors = {"e"};
+    m.expert_file = "x";
+    m.largest_expert_layer_bytes = 30;
+    m.largest_layer_dense_bytes = 31;
+    m.layer_dense_bytes = {32, 33};
+    for (int g = 0; g < (int) WeightGroup::count; ++g)
+        m.groups[g] = {40ull + g, 50ull + g, g % 2 == 0, g % 2 == 1};
+    m.expert_slice_bytes = 34;
+    m.token_cycle_bytes = 35;
+    m.expert_type_id = 36;
+    m.expert_type_ids = {37};
+    m.tied_output_head = true;
+    m.has_mtp = true;
+    m.draft_context_bytes = 38;
+    m.ok = true;
+    m.error = "none";
+    const json kept = header_facts_json(r);
+    RemoteHeader back;
+    check(header_facts_from(json::parse(kept.dump()), back), "facts: a kept header reads back");
+    check(header_facts_json(back) == kept, "facts: every field comes back as it was kept");
+    check(back.header.vocab_hash == h.vocab_hash && back.model.groups[1].streamable &&
+              back.model.layer_dense_bytes[1] == 33,
+          "facts: a 64-bit hash, a group and a per-layer list come back whole");
+    json broken = kept;
+    broken["model"].erase("token_cycle_bytes");
+    check(!header_facts_from(broken, back), "facts: a file missing a field is not read, the header is");
+}
+
+static void calibration_tests() {
+    RunLog log;
+    check(log.calibration("") == 0.0, "calibration: nothing measured, nothing set right");
+    const auto run = [&log](const std::string & path, const std::string & regime, double predicted, double measured,
+                            int tokens) {
+        log.begin({{"path", path}, {"regime", regime}, {"priced_tok_s", predicted}});
+        log.measured(path, {{"s_per_token", 1.0 / measured}, {"tokens", tokens}});
+    };
+    run("a", "streamed", 20.0, 14.0, 200);
+    run("b", "streamed", 10.0, 7.0, 200);
+    run("c", "held", 40.0, 40.0, 200);
+    run("d", "held", 40.0, 4.0, 5);
+    check(std::abs(log.calibration("streamed") - 0.7) < 1e-9,
+          "calibration: measured over predicted, from the runs of the same regime");
+    check(std::abs(log.calibration("held") - 1.0) < 1e-9, "calibration: a turn too short to time is not counted");
+    check(std::abs(log.calibration("other") - 0.7) < 1e-9,
+          "calibration: a regime never run takes the median of every run");
+    run("e", "held", 40.0, 1.0, 200);
+    run("f", "held", 40.0, 1.0, 200);
+    check(log.calibration("held") == 0.25, "calibration: bounded, so odd turns do not reprice every model at will");
+}
+
+static void discover_tests() {
+    std::string err;
+    std::vector<std::string> warnings;
+    DiscoverSources src;
+    {
+        std::ifstream in(BMOE_SOURCES_PATH, std::ios::binary);
+        check(in.good(), "discover: catalog/sources.json is readable");
+        check(parse_discover_sources(json::parse(in), src, warnings, err) && !src.publishers.empty() &&
+                  warnings.empty(),
+              "discover: the shipped sources parse cleanly: " + err);
+    }
+    check(!parse_discover_sources(json{{"version", 2}}, src, warnings, err), "discover: another version is refused");
+    check(!parse_discover_sources(json::parse(R"({"version":1,"rules":{},"publishers":[]})"), src, warnings, err),
+          "discover: no publisher is refused");
+    warnings.clear();
+    check(parse_discover_sources(json::parse(R"({"version":1,"publishers":[{"author":"a"}]})"), src, warnings, err) &&
+              warnings.empty(),
+          "discover: sources need no choice of model, only publishers");
+    check(parse_discover_sources(json::parse(R"({"version":1,
+            "rules":{"quants":["q4_k_m"],"repos_per_publisher":999,"sort":"down&loads","min_gib":1.5},
+            "publishers":[{"author":"good"},{"author":"../bad"},{"author":"good"},{"author":"two","repos":3,"sort":"likes"}]})"),
+                                 src, warnings, err) &&
+              src.publishers.size() == 2 && src.publishers[1].repos == 3 && src.publishers[1].sort == "likes" &&
+              src.rules.repos_per_publisher == 8 && src.rules.sort == "downloads" && warnings.size() == 3,
+          "discover: a bad author, a duplicate, a count out of bounds and a sort that is not a field name are "
+          "dropped with warnings, the rest kept, and the old choices of quantization and size ignored");
+
+    check(hf_author_url("https://huggingface.co", "ggml-org", "downloads", 8) ==
+              "https://huggingface.co/api/models?author=ggml-org&filter=gguf&sort=downloads&direction=-1&limit=8"
+              "&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=lastModified&expand%5B%5D=gated"
+              "&expand%5B%5D=sha&expand%5B%5D=pipeline_tag&expand%5B%5D=tags",
+          "discover: a publisher's listing URL asks for the commit, the task and the tags with the other fields");
+
+    // A repository is one family: every complete model of it, ascending by size.
+    DiscoverRules rules;
+    rules.originals_only = false;
+    const auto model = [](const std::string & name, uint64_t bytes, int count = 1, int have = 1) {
+        HfModel m;
+        m.name = name;
+        m.quant = quant_from_name(name);
+        m.count = count;
+        for (int i = 0; i < have; ++i)
+            m.files.push_back({name, bytes / (uint64_t) have, "", ""});
+        m.bytes = bytes;
+        m.role = file_role_name(file_role_hint(name));
+        return m;
+    };
+    {
+        const std::vector<HfModel> fam =
+            family_variants({model("x-Q8_0.gguf", 500), model("mmproj-x-F16.gguf", 50), model("x-Q2_K.gguf", 200),
+                             model("x-Q4_K_M-00001-of-00002.gguf", 600, 2, 1), model("x-IQ4_XS.gguf", 300)});
+        check(fam.size() == 3 && fam[0].name == "x-Q2_K.gguf" && fam[1].name == "x-IQ4_XS.gguf" &&
+                  fam[2].name == "x-Q8_0.gguf",
+              "discover: a family keeps every complete model by size, no companion and no split set with shards "
+              "missing");
+    }
+    {
+        const std::vector<HfModel> fam =
+            family_variants({model("gpt-oss-20b-MXFP4.gguf", 500), model("eagle3-gpt-oss-20b-BF16.gguf", 50),
+                             model("gpt-oss-20b-F16.gguf", 900)},
+                            "acme/gpt-oss-20b-GGUF");
+        check(fam.size() == 2 && fam[0].name == "gpt-oss-20b-MXFP4.gguf" && fam[1].name == "gpt-oss-20b-F16.gguf",
+              "discover: a family is the files named as its repository; another model beside them is not a variant");
+        check(family_variants({model("ggml-model-f16.gguf", 500)}, "acme/models-moved").empty(),
+              "discover: a repository none of whose files bear its name offers no family");
+        check(family_variants({model("Qwen4-35B-A3B-UD-Q4_K_XL.gguf", 500)}, "acme/Qwen4-35B-A3B-GGUF").size() == 1,
+              "discover: the repository's name matches its files whatever the case and the -GGUF it carries");
+    }
+
+    HfRepoHit hit;
+    hit.sha = "abc";
+    rules.pipeline_tags = {"text-generation"};
+    check(discover_hit_wanted(hit, rules), "discover: a repository that names no task is kept");
+    hit.pipeline_tag = "feature-extraction";
+    check(!discover_hit_wanted(hit, rules), "discover: a repository for another task is skipped");
+    hit.pipeline_tag = "text-generation";
+    hit.gated = true;
+    check(!discover_hit_wanted(hit, rules), "discover: a gated repository is skipped (no token here)");
+    hit.gated = false;
+    hit.sha.clear();
+    check(!discover_hit_wanted(hit, rules), "discover: a repository without a commit is skipped");
+    hit.sha = "abc";
+    rules.originals_only = true;
+    check(!discover_hit_wanted(hit, rules),
+          "discover: with originals only, a repository that names no base model is skipped (no maker known)");
+    hit.base_model = "Qwen/Qwen4-35B-A3B";
+    check(discover_hit_wanted(hit, rules), "discover: one that names its base model is kept for its lineage");
+    hit.base_model.clear();
+    rules.originals_only = false;
+    check(parents_of(json::parse(R"(["base_model:Qwen/Q-Base","base_model:finetune:Qwen/Q-Base",
+                                    "base_model:merge:A/x","base_model:quantized:B/y","license:apache-2.0"])")) ==
+              std::vector<std::string>({"A/x", "Qwen/Q-Base"}),
+          "discover: a model's parents are every base it was made from, its quantization aside");
+    check(parents_of(json::parse(R"(["transformers"])")).empty() &&
+              hf_model_tags_url("https://hub.test", "Qwen/Q") ==
+                  "https://hub.test/api/models/Qwen/Q?expand%5B%5D=tags&expand%5B%5D=createdAt",
+          "discover: a model trained from nothing has no parent; its tags are asked of its own page");
+    check(base_model_of(
+              json::parse(R"(["gguf","base_model:Qwen/Qwen4-35B-A3B","base_model:quantized:Qwen/Qwen4-35B-A3B"])")) ==
+              "Qwen/Qwen4-35B-A3B",
+          "discover: the base model is the one the repository was quantized from");
+    check(base_model_of(json::parse(R"(["base_model:A/x","base_model:B/y"])")).empty() &&
+              base_model_of(json::parse(R"(["base_model:finetune:A/x"])")).empty() &&
+              base_model_of(json::parse(R"(["base_model:A/x"])")) == "A/x",
+          "discover: a merge of several bases names none; a single plain base is the base");
+
+    // A fake site: two publishers, one of whose repositories cannot be listed, and a third not there.
+    struct FakeHub : HttpFetch {
+        std::map<std::string, std::string> pages;
+        int gets = 0;
+        bool get(const std::string & url,
+                 uint64_t,
+                 uint64_t,
+                 const std::string &,
+                 std::string & body,
+                 std::string & error) override {
+            ++gets;
+            const auto it = pages.find(url);
+            if (it == pages.end()) {
+                error = "HTTP 404";
+                return false;
+            }
+            body = it->second;
+            return true;
+        }
+    };
+    const std::string ep = "https://hub.test";
+    const std::string sha_a = "1111111111111111111111111111111111111111";
+    const std::string sha_b = "2222222222222222222222222222222222222222";
+    const std::string sha_c = "3333333333333333333333333333333333333333";
+    FakeHub hub;
+    hub.pages[hf_author_url(ep, "alpha", "downloads", 4)] =
+        R"([{"id":"alpha/Big-MoE-GGUF","downloads":900,"likes":10,"lastModified":"2026-11-01T00:00:00.000Z","gated":false,"sha":")" +
+        sha_a + R"(","pipeline_tag":"text-generation"},
+            {"id":"alpha/Embed-GGUF","downloads":800,"gated":false,"sha":"aa","pipeline_tag":"feature-extraction"},
+            {"id":"alpha/Gated-GGUF","downloads":700,"gated":"manual","sha":"bb"},
+            {"id":"alpha/Broken-GGUF","downloads":600,"gated":false,"sha":")" +
+        sha_c + R"("}])";
+    hub.pages[ep + "/api/models/alpha/Big-MoE-GGUF/tree/" + sha_a + "?recursive=true"] = R"([
+        {"type":"file","path":"Big-MoE-Q8_0.gguf","size":4000},
+        {"type":"file","path":"Q4_K_M/Big-MoE-Q4_K_M-00001-of-00002.gguf","size":1000,
+         "lfs":{"oid":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","size":1000}},
+        {"type":"file","path":"Q4_K_M/Big-MoE-Q4_K_M-00002-of-00002.gguf","size":1000}])";
+    hub.pages[hf_author_url(ep, "beta", "likes", 4)] =
+        R"([{"id":"beta/Small-GGUF","downloads":50,"gated":false,"sha":")" + sha_b + R"("}])";
+    hub.pages[ep + "/api/models/beta/Small-GGUF/tree/" + sha_b + "?recursive=true"] =
+        R"([{"type":"file","path":"Small-Q4_K_M.gguf","size":300},{"type":"file","path":"README.md","size":1}])";
+    DiscoverSources s2;
+    s2.rules.repos_per_publisher = 4;
+    s2.rules.pipeline_tags = {"text-generation"};
+    s2.rules.originals_only = false;
+    s2.publishers = {{"alpha", 0, ""}, {"beta", 0, "likes"}, {"gamma", 0, ""}};
+    std::atomic<bool> stop{false};
+    std::vector<std::string> errors;
+    std::vector<DiscoveredModel> found = discover_models(hub, ep, s2, stop, errors);
+    check(found.size() == 2 && found[0].repo == "alpha/Big-MoE-GGUF" && found[1].repo == "beta/Small-GGUF" &&
+              found[0].revision == sha_a && found[0].variants.size() == 2 &&
+              found[0].variants[0].name == "Q4_K_M/Big-MoE-Q4_K_M-00001-of-00002.gguf" &&
+              found[0].variants[0].bytes == 2000 && found[0].variants[1].name == "Big-MoE-Q8_0.gguf" &&
+              found[0].downloads == 900 && found[0].publisher == "alpha",
+          "discover: each wanted repository gives its family, every variant, at the commit it was listed at");
+    check(errors.size() == 2 && hub.gets == 6,
+          "discover: a repository and a publisher that could not be read are named, the embedding and gated "
+          "repositories never listed");
+    const CatalogEntry de = discovered_entry(ep, found[0], found[0].variants[0]);
+    check(de.id == "hf:alpha/Big-MoE-GGUF/Q4_K_M/Big-MoE-Q4_K_M-00001-of-00002.gguf" && de.files.size() == 2 &&
+              de.files[0].url == ep + "/alpha/Big-MoE-GGUF/resolve/" + sha_a +
+                                     "/Q4_K_M/Big-MoE-Q4_K_M-00001-of-00002.gguf?download=true" &&
+              de.files[0].sha256.size() == 64 && de.quant == "Q4_K_M",
+          "discover: the entry has the id /api/hf/add gives it, and its files are pinned to the commit");
+    const json dj = discovered_json(ep, found[0]);
+    check(dj["id"] == "hf:alpha/Big-MoE-GGUF" && dj["bytes"] == 2000 && dj["revision"] == sha_a &&
+              dj["files"].size() == 2 && dj["publisher"] == "alpha" && dj["variants"].size() == 2 &&
+              dj["variants"][0]["id"] == de.id && dj["variants"][1]["quant"] == "Q8_0",
+          "discover: the answer's object is the family, its shown variant's entry, every variant and where it "
+          "came from");
+    s2.rules.max_entries = 1;
+    found = discover_models(hub, ep, s2, stop, errors);
+    check(found.size() == 1 && found[0].publisher == "alpha", "discover: the list is capped at max_entries");
+    s2.rules.max_entries = 32;
+
+    // The same release from two publishers is one family, the first publisher's.
+    FakeHub hub2;
+    const std::string tree = R"([{"type":"file","path":"Big-MoE-Q4_K_M.gguf","size":1000}])";
+    hub2.pages[hf_author_url(ep, "alpha", "downloads", 4)] = R"([{"id":"alpha/Big-MoE-GGUF","gated":false,"sha":")" +
+                                                             sha_a +
+                                                             R"(","tags":["base_model:quantized:Maker/Big-MoE"]}])";
+    hub2.pages[hf_author_url(ep, "beta", "likes", 4)] =
+        R"([{"id":"beta/Big-MoE-GGUF","gated":false,"sha":")" + sha_b +
+        R"(","tags":["base_model:quantized:maker/Big-MoE"]},{"id":"beta/Fork-GGUF","gated":false,"sha":")" + sha_c +
+        R"(","tags":["base_model:quantized:Other/Fork"]},{"id":"beta/Lost-GGUF","gated":false,"sha":")" + sha_c +
+        R"(","tags":["base_model:quantized:Gone/Model"]}])";
+    // The lineage: Maker's model is a fine-tune of Maker's base, trained from nothing; Other's is a
+    // fine-tune of Maker's model (an uncensored re-release, say); Gone's page cannot be read.
+    hub2.pages[hf_model_tags_url(ep, "Maker/Big-MoE")] =
+        R"({"tags":["base_model:finetune:Maker/Big-MoE-Base"],"createdAt":"2026-10-01T00:00:00.000Z"})";
+    hub2.pages[hf_model_tags_url(ep, "Maker/Big-MoE-Base")] = R"({"tags":["transformers"]})";
+    hub2.pages[hf_model_tags_url(ep, "Other/Fork")] = R"({"tags":["base_model:finetune:Maker/Big-MoE"]})";
+    hub2.pages[ep + "/api/models/alpha/Big-MoE-GGUF/tree/" + sha_a + "?recursive=true"] = tree;
+    hub2.pages[ep + "/api/models/beta/Big-MoE-GGUF/tree/" + sha_b + "?recursive=true"] = tree;
+    DiscoverSources s3;
+    s3.rules.repos_per_publisher = 4;
+    s3.publishers = {{"alpha", 0, ""}, {"beta", 0, "likes"}};
+    errors.clear();
+    const std::vector<DiscoveredModel> once = discover_models(hub2, ep, s3, stop, errors);
+    check(once.size() == 1 && once[0].repo == "alpha/Big-MoE-GGUF",
+          "discover: one family per base model, the first publisher's; a fork of a model made by someone else is "
+          "never listed");
+    check(errors.size() == 1 && errors[0].rfind("Gone/Model: ", 0) == 0,
+          "discover: a base model whose page cannot be read is named, and its repository left out");
+    check(parse_site_time("2026-10-01T00:00:00.000Z") == 1790812800 && parse_site_time("1970-01-01T00:00:00Z") == 0 &&
+              parse_site_time("not a date") == 0,
+          "discover: the site's dates read as Unix seconds");
+    s3.rules.max_age_days = 30;
+    errors.clear();
+    check(discover_models(hub2, ep, s3, stop, errors, parse_site_time("2026-10-20T00:00:00Z")).size() == 1 &&
+              discover_models(hub2, ep, s3, stop, errors, parse_site_time("2026-12-20T00:00:00Z")).empty(),
+          "discover: a model released longer ago than max_age_days is left out, a recent one kept");
+    s3.rules.max_age_days = 0;
+
+    DiscoveredModel back;
+    check(discovered_from_record(discovered_record(found[0]), back) && back.variants.size() == 2 &&
+              back.variants[0].name == found[0].variants[0].name && back.variants[0].bytes == 2000 &&
+              back.variants[0].files.size() == 2 && back.revision == sha_a && back.variants[0].quant == "Q4_K_M",
+          "discover: a kept record reads back as the family it was");
+    json bad = discovered_record(found[0]);
+    bad["variants"][0]["files"][0]["path"] = "../../etc/x.gguf";
+    check(!discovered_from_record(bad, back), "discover: a kept record whose path climbs out is refused");
+
+    // The kept list: answered from memory, refreshed when stale, kept on disk across starts.
+    s2.rules.max_entries = 32;
+    const fs::path cache = fs::temp_directory_path() / ("bmoe-discover-test-" + std::to_string(std::rand()) + ".json");
+    std::time_t t = 1000000;
+    const auto clock = [&t] { return t; };
+    {
+        Discovery d(hub, ep, cache.u8string(), {}, clock);
+        check(!d.snapshot(false).configured, "discover: no sources, nothing is discovered");
+        d.configure(s2);
+        d.refresh_now();
+        const Discovery::Snapshot s = d.snapshot(false);
+        check(s.models.size() == 2 && !s.stale && !s.refreshing && s.fetched_at == t && s.error.empty(),
+              "discover: a refresh is the answer, fresh");
+        CatalogEntry e;
+        check(d.entry(de.id, e) && e.files.size() == 2 && !d.entry("hf:nope/x.gguf", e),
+              "discover: a discovered variant's entry is found by its id, for the header check");
+        DiscoveredModel f;
+        check(d.family("hf:alpha/Big-MoE-GGUF", f) && f.variants.size() == 2 && !d.family(de.id, f),
+              "discover: a family is found by its own id, which is no variant's");
+    }
+    check(fs::exists(cache), "discover: the answer is kept in the data folder");
+    FakeHub offline;
+    {
+        Discovery d(offline, ep, cache.u8string(), {}, clock);
+        d.configure(s2);
+        Discovery::Snapshot s = d.snapshot(false);
+        check(s.models.size() == 2 && !s.stale && !s.refreshing && offline.gets == 0,
+              "discover: the kept answer is there at the next start, with nothing asked of the network");
+        t += kDiscoverTtlSeconds;
+        d.refresh_now();
+        s = d.snapshot(false);
+        check(s.models.size() == 2 && !s.error.empty(),
+              "discover: offline, a refresh keeps the last answer and says why it found nothing");
+        check(s.stale && !s.refreshing, "discover: stale, but a failure this recent is not retried at once");
+        t += kDiscoverRetrySeconds;
+        s = d.snapshot(false);
+        check(s.stale && s.refreshing, "discover: stale and past the retry wait, a refresh starts in the background");
+        d.cancel();
+        check(d.snapshot(false).models.size() == 2, "discover: the list stands while and after it refreshes");
+    }
+    {
+        DiscoverSources other = s2;
+        other.publishers.pop_back();
+        Discovery d(offline, ep, cache.u8string(), {}, clock);
+        d.configure(other);
+        const Discovery::Snapshot s = d.snapshot(false);
+        check(s.models.size() == 2 && s.stale, "discover: an answer kept for other sources is shown but stale");
+        d.cancel();
+    }
+    std::error_code ec;
+    fs::remove(cache, ec);
+}
+
+// Which variant of a family is offered here (model_pick.h): the rule over the checks alone, and the
+// profile a variant is priced on before its own header is read.
+static void model_pick_tests() {
+    const auto vc = [](uint64_t bytes, bool runs, bool priced = false, double tok_s = 0) {
+        VariantCheck c;
+        c.bytes = bytes;
+        c.runs = runs;
+        c.priced = priced;
+        c.tok_s = tok_s;
+        return c;
+    };
+    check(kReadingTokS == 8.0, "pick: the reader's pace is one constant");
+    {
+        ModelProfile w;
+        w.ok = w.is_moe = true;
+        w.n_params = 100;
+        w.expert_params = 100;
+        w.expert_bytes = 20; // 100 expert parameters in 20 bytes
+        w.file_bytes = 60;
+        check(std::fabs(weight_bits(w) - 1.6) < 1e-9, "offer: a MoE's bits are its experts', not the file's");
+        w.is_moe = false;
+        check(std::fabs(weight_bits(w) - 4.8) < 1e-9, "offer: a dense model's are the whole file's");
+    }
+    check(offer_here(4.5, true, false, 20ull << 30, 8ull << 30).ok, "offer: a MoE past memory is offered (it streams)");
+    check(!offer_here(1.6, true, false, 10ull << 30, 64ull << 30).ok &&
+              offer_here(1.6, true, false, 10ull << 30, 64ull << 30).why.find("1.6 bits") != std::string::npos,
+          "offer: fewer than two bits a weight is not, and says so");
+    check(offer_here(2.0, true, false, 1, 0).ok && offer_here(0, true, false, 1, 0).ok &&
+              offer_here(1.1, false, false, 1, 0).ok,
+          "offer: two bits is, bits unknown pass, and a model made below two bits (no floor) passes");
+    check(!offer_here(4.5, true, true, 9ull << 30, 8ull << 30).ok &&
+              offer_here(4.5, true, true, 7ull << 30, 8ull << 30).ok && offer_here(4.5, true, true, 9ull << 30, 0).ok,
+          "offer: a dense model only where it fits what the process may hold; a budget unknown passes");
+    check(pick_variant({vc(1, true, true, 30), vc(2, true, true, 12), vc(3, true, true, 6), vc(4, false)}) == 1,
+          "pick: the largest variant at a reader's pace is taken");
+    check(pick_variant({vc(1, true, true, 5), vc(2, true, true, 3), vc(3, false)}) == 0,
+          "pick: none at a reader's pace, the fastest that runs is taken");
+    check(pick_variant({vc(1, true), vc(2, true), vc(3, false)}) == 1,
+          "pick: a machine not measured yet takes the largest that runs and fits the disk");
+    check(pick_variant({vc(1, false), vc(2, false)}) == -1, "pick: nothing that runs, nothing is picked");
+    check(pick_variant({}) == -1, "pick: an empty family picks nothing");
+
+    // The estimates say the largest is good; its own header says it is not: the pick steps down, and the
+    // next is confirmed in turn.
+    std::vector<VariantCheck> est = {vc(1, true, true, 20), vc(2, true, true, 10), vc(3, true, true, 9)};
+    std::vector<size_t> asked;
+    int confirmed = 0;
+    bool failed = false;
+    int i = pick_confirmed(
+        est,
+        [&](size_t k, VariantCheck & c) {
+            asked.push_back(k);
+            if (k == 2) c.tok_s = 7;
+            if (k == 1) c.runs = false;
+            return true;
+        },
+        confirmed, failed);
+    check(i == 0 && !failed && confirmed == 3 && asked == std::vector<size_t>{2, 1, 0},
+          "pick: a confirmation that fails the rule steps to the next smaller and confirms it");
+    asked.clear();
+    i = pick_confirmed(
+        est,
+        [&](size_t k, VariantCheck &) {
+            asked.push_back(k);
+            return true;
+        },
+        confirmed, failed);
+    check(i == 2 && confirmed == 1 && asked.size() == 1, "pick: a confirmed pick ends with one header read");
+    i = pick_confirmed(est, [](size_t, VariantCheck &) { return false; }, confirmed, failed);
+    check(i == -1 && failed, "pick: a header that cannot be read is an error, not a pick");
+    int calls = 0;
+    i = pick_confirmed(
+        {vc(1, true, true, 9), vc(2, true, true, 9), vc(3, true, true, 9), vc(4, true, true, 9)},
+        [&](size_t, VariantCheck & c) {
+            ++calls;
+            c.runs = false;
+            return true;
+        },
+        confirmed, failed);
+    check(i == -1 && calls == 4, "pick: the confirmations are bounded by the family's size");
+
+    ModelProfile m;
+    m.ok = true;
+    m.file_bytes = 1000;
+    m.dense_bytes = 200;
+    m.expert_bytes = 800;
+    m.token_cycle_bytes = 100;
+    m.n_params = 42;
+    m.layer_dense_bytes = {10, 20};
+    m.groups[0].bytes = 400;
+    m.groups[0].bytes_per_token = 40;
+    const ModelProfile h = scaled_profile(m, 0.5);
+    check(h.file_bytes == 500 && h.dense_bytes == 100 && h.expert_bytes == 400 && h.token_cycle_bytes == 50 &&
+              h.layer_dense_bytes[1] == 10 && h.groups[0].bytes == 200 && h.groups[0].bytes_per_token == 20 &&
+              h.n_params == 42,
+          "pick: a variant's profile is the header's bytes scaled to its size, its parameters kept");
+}
+
+static void device_picture_tests() {
+    std::ifstream f(BMOE_DEVICES_PATH);
+    check(f.good(), "catalog/devices.json is readable");
+    const json catalog = json::parse(f, nullptr, false);
+    DevicePictures pics;
+    const std::vector<std::string> warnings = pics.load(catalog);
+    check(warnings.empty(), "every shipped picture row loads");
+    const auto id_of = [&](const char * kind, const char * desc, const char * backend = "") {
+        const json p = pics.find(kind, desc, "", backend);
+        return p.is_object() ? p.value("src", std::string()) : std::string();
+    };
+    // Every shipped picture is a drawing of the kind of part; the NPU is told by its backend.
+    check(id_of("card", "NVIDIA GeForce RTX 4070") == "devices/card.svg", "a card");
+    check(id_of("cpu", "AMD Ryzen 7 7700X 8-Core Processor") == "devices/cpu.svg", "a processor");
+    check(id_of("shared", "Apple M2") == "devices/shared.svg", "a chip that shares its memory");
+    check(id_of("shared", "Hexagon", "HTP") == "devices/npu.svg", "an NPU by its backend");
+    check(id_of("storage", "") == "devices/storage.svg", "the machine's storage");
+    check(id_of("memory", "") == "devices/memory.svg", "the machine's memory");
+
+    // A row's pattern, and the first match winning, on a table of its own: the specific row before
+    // its kind's fallback, a photograph with its credit.
+    DevicePictures rules;
+    const json table = {
+        {"pictures", json::array({{{"id", "rtx"},
+                                   {"match", {{"kind", "card"}, {"description", "RTX 40\\d\\d"}}},
+                                   {"src", "devices/rtx.jpg"},
+                                   {"credit", "Someone"}},
+                                  {{"id", "card"}, {"match", {{"kind", "card"}}}, {"src", "devices/card.svg"}}})}};
+    check(rules.load(table).empty() && rules.size() == 2, "a table of two rows loads");
+    const json rtx = rules.find("card", "NVIDIA GeForce RTX 4070");
+    check(rtx.value("src", std::string()) == "devices/rtx.jpg" && rtx.value("credit", std::string()) == "Someone",
+          "the specific row wins, with its credit");
+    check(rules.find("card", "Some card nobody listed").value("src", std::string()) == "devices/card.svg",
+          "an unknown card falls back");
+    check(rules.find("cpu", "AMD Ryzen").is_null(), "no row for a kind, no picture");
+
+    DevicePictures bad;
+    const json rows = {
+        {"pictures", json::array({{{"id", "up"}, {"src", "../etc/passwd"}},
+                                  {{"id", "abs"}, {"src", "/abs.png"}},
+                                  {{"id", "re"}, {"src", "x.png"}, {"match", {{"description", "("}}}}})}};
+    check(bad.load(rows).size() == 3 && bad.size() == 0, "unsafe or broken rows are refused, each said");
+
+    json body = {{"devices", json::array({{{"name", "CUDA0"}, {"kind", "card"}, {"description", "RTX 5090"}}})},
+                 {"host", json::object()}};
+    pics.decorate(body);
+    check(body["devices"][0]["picture"].value("src", "") == "devices/card.svg", "decorate names the device's picture");
+    check(body["host"].contains("memory_picture") && body["host"].contains("storage_picture"),
+          "and the machine's parts");
+}
+
+// A tried change, said in a person's words: the speed from the plan's own price, the memory against
+// what is free, and the settings the rules moved around it.
+static void plan_effect_tests() {
+    const auto body = [](double s, uint64_t held, const char * cache) {
+        return json{
+            {"predicted", {{"s_per_token", s}}},
+            {"memory", {{"pools", json::array({{{"name", "host"}, {"held_bytes", held}, {"cap_bytes", 8ull << 30}}})}}},
+            {"decisions", json::array({{{"knob", "cache-mb"}, {"group", "set"}, {"value", cache}},
+                                       {{"knob", "ubatch"}, {"group", "set"}, {"value", "512"}}})}};
+    };
+    const json base = body(0.05, 6ull << 30, "5000");
+    json e = plan_effects(base, body(0.1, 3ull << 30, "1500"), {"cache-mb"});
+    check(e.size() == 2 && e[0]["code"] == "speed" && e[0]["tone"] == "warn" &&
+              e[0]["text"].get<std::string>().find("50% slower") != std::string::npos,
+          "half the rate is 50% slower");
+    check(e[1]["code"] == "memory" && e[1]["tone"] == "ok", "fits");
+    e = plan_effects(base, body(0.05, 9ull << 30, "12000"), {"cache-mb"});
+    check(e[0]["tone"] == "ok" && e[1]["tone"] == "err", "same speed, over the memory");
+    json moved = body(0.05, 6ull << 30, "5000");
+    moved["decisions"][1]["value"] = "256";
+    e = plan_effects(base, moved, {"threads"});
+    check(e.back()["code"] == "moved" && e.back()["moved"][0]["knob"] == "ubatch",
+          "a setting the rules moved is named");
 }
 
 int main() {
@@ -2961,19 +3976,28 @@ int main() {
     queue_tests();
     settings_tests();
     planning_config_tests();
+    plan_layer_model_tests();
     json_tests();
     access_tests();
     llama_compat_tests();
     request_sampling_tests();
+    text_completion_tests();
     file_tests();
     decide_tests();
     model_files_tests();
     hf_tests();
+    calibration_tests();
+    header_facts_tests();
+    discover_tests();
+    model_pick_tests();
+    device_picture_tests();
+    plan_effect_tests();
     plan_view_tests();
     catalog_tests();
     download_tests();
     event_bus_tests();
     keepalive_tests();
+    client_watch_tests();
     url_entry_tests();
     model_delete_tests();
     model_folders_tests();
